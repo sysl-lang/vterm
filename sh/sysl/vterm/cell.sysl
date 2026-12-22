@@ -1,0 +1,53 @@
+module sh.sysl.vterm
+
+// What one cell of the grid holds, and the pen that writes it.
+
+/** A colour as a program asked for it: the terminal's default, one of the 256 indexed colours (0-15
+ * being the sixteen of SGR 30-37, 90-97), or a 24-bit colour. The view maps `Default` and the
+ * indexed ones to its palette.
+ */
+enum Color derives Eq
+    Default
+    Indexed(index: u8)
+    Rgb(r: u8, g: u8, b: u8)
+
+/** The attribute bits of a pen. */
+const bold: u16 = 1
+const dim: u16 = 2
+const italic: u16 = 4
+const underline: u16 = 8
+const double_underline: u16 = 16
+const curly_underline: u16 = 32
+const blink: u16 = 64
+const inverse: u16 = 128
+const hidden: u16 = 256
+const strike: u16 = 512
+const overline: u16 = 1024
+
+/** What the next character is written with: colours, attribute bits, and the OSC 8 link it belongs
+ * to (0 for none; otherwise an index into the terminal's link table).
+ */
+struct Pen derives Eq
+    fg: Color
+    bg: Color
+    ul: Color
+    flags: u16
+    link: u32
+
+/** The pen a terminal starts with and SGR 0 returns to. */
+plain_pen() -> Pen = Pen(Default, Default, Default, 0, 0)
+
+/** One cell. `width` is 1 for an ordinary character, 2 for the first half of a wide one, and 0 for
+ * the spacer a wide character's second half is. `cp` 0 with width 1 is a blank never written.
+ * `extra` is 0 or the index of the combining marks written on this cell, in the screen's table.
+ */
+struct Cell derives Eq
+    cp: u32
+    extra: u32
+    width: u8
+    pen: Pen
+
+/** A blank cell drawn with a pen's background, as erasing leaves it (ECMA-48's erase fills with the
+ * current background in xterm; nothing else of the pen carries over).
+ */
+blank_cell(pen: Pen) -> Cell = Cell(0, 0, 1, Pen(Default, pen.bg, Default, 0, 0))

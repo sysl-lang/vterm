@@ -1,0 +1,423 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+
+// The DEC ANSI parser's state machine, as Paul Williams describes the VT500's (vt100.net/emu/
+// dec_ansi_parser), fed code points after UTF-8 decoding. One code point in, at most one `Action`
+// out; the parameters, intermediates and string of a dispatched sequence are read from the parser
+// before the next code point is fed.
+
+enum State
+    Ground
+    Escape
+    EscapeIntermediate
+    CsiEntry
+    CsiParam
+    CsiIntermediate
+    CsiIgnore
+    DcsEntry
+    DcsParam
+    DcsIntermediate
+    DcsPassthrough
+    DcsIgnore
+    OscString
+    SosPmApcString
+
+/** What one code point asks of the screen. */
+enum Action derives Eq
+    NoAction
+    Print(cp: u32)
+    Execute(code: u32)
+    Csi(final: u8)
+    Esc(final: u8)
+    Osc
+    Dcs(final: u8)
+
+/** The most parameters a sequence keeps; more are dropped and the sequence still dispatches. */
+const max_params: usize = 32
+
+/** The largest value a parameter takes; bigger numbers saturate here. */
+const max_param: u32 = 65535
+
+/** The most bytes of an OSC or DCS string kept; more are dropped and the string still dispatches. */
+const max_string: usize = 4096
+
+struct Parser
+    state: State
+    /** The parameters of the sequence being read; a missing one is `none_param`. */
+    params: Buf[u32]
+    /** For each parameter, whether a `:` rather than a `;` came before it -- a sub-parameter. */
+    subs: Buf[bool]
+    /** `?`, `>`, `<` or `=` where the sequence opened with one, else 0. */
+    marker: u8
+    inter: Buf[u8]
+    /** Set where a sequence had more intermediates than kept, which makes it ignored. */
+    overflow: bool
+    /** Set once the parameters are full, so the rest of the sequence's digits are dropped. */
+    dropping: bool
+    text: Buf[u8]
+    /** The final byte of the DCS whose data is being passed through. */
+    dcs_final: u8
+    /** Whether the escape just read was inside a string, so a `\` after it ends that string. */
+    from_string: State
+end Parser
+
+/** What a parameter that was not given reads as; `param(i, default)` replaces it. */
+const none_param: u32 = 0xFFFFFFFF
+
+parser() -> Parser = Parser(Ground, buf(), buf(), 0, buf(), false, false, buf(), 0, Ground)
+
+/** `cp` appended to `out` as UTF-8. */
+encode_utf8(cp: u32, out: Buf[u8])
+    if cp < 0x80
+        out.push(u8(cp))
+    else if cp < 0x800
+        out.push(u8(0xC0 | (cp >> 6)))
+        out.push(u8(0x80 | (cp & 0x3F)))
+    else if cp < 0x10000
+        out.push(u8(0xE0 | (cp >> 12)))
+        out.push(u8(0x80 | ((cp >> 6) & 0x3F)))
+        out.push(u8(0x80 | (cp & 0x3F)))
+    else
+        out.push(u8(0xF0 | (cp >> 18)))
+        out.push(u8(0x80 | ((cp >> 12) & 0x3F)))
+        out.push(u8(0x80 | ((cp >> 6) & 0x3F)))
+        out.push(u8(0x80 | (cp & 0x3F)))
+end encode_utf8
+
+impl Parser
+    /** The `i`th parameter, or `default` where it was not given (or given as 0 when `zero_default`,
+     * which is what most CSI functions say a 0 means).
+     */
+    param(self, i: usize, default: u32) -> u32
+        if i >= self.params.len() then return default
+
+        val v = self.params[i]
+
+        if v == none_param then default else v
+    end param
+
+    /** The number of parameters the sequence carried (a sequence with none has none). */
+    param_count(self) -> usize = self.params.len()
+
+    /** Whether parameter `i` followed a `:`, making it a sub-parameter of the one before. */
+    is_sub(self, i: usize) -> bool = i < self.subs.len() && self.subs[i]
+
+    /** The first intermediate, or 0. */
+    intermediate(self) -> u8 = if self.inter.len() > 0 then self.inter[0] else 0
+
+    /** The OSC or DCS string just dispatched, as bytes. */
+    string(self) -> []const u8 = self.text.view()
+
+    private clear(*self)
+        self.params.clear()
+        self.subs.clear()
+        self.marker = 0
+        self.inter.clear()
+        self.overflow = false
+        self.dropping = false
+
+    private collect(*self, c: u32)
+        if self.inter.len() < 2 then self.inter.push(u8(c)) else self.overflow = true
+
+    private digit(*self, c: u32)
+        if self.params.len() == 0
+            self.params.push(none_param)
+            self.subs.push(false)
+
+        // Past the last parameter kept, digits are dropped rather than run into it.
+        if self.dropping then return
+
+        val i = self.params.len() - 1
+
+        val old = self.params[i]
+        val base = if old == none_param then 0 else old
+        val v = base * 10 + (c - 0x30)
+
+        self.params[i] = if v > max_param then max_param else v
+    end digit
+
+    private separator(*self, c: u32)
+        if self.params.len() == 0
+            self.params.push(none_param)
+            self.subs.push(false)
+
+        if self.params.len() < max_params
+            self.params.push(none_param)
+            self.subs.push(c == 0x3A)
+        else
+            self.dropping = true
+    end separator
+
+    private put(*self, c: u32)
+        if self.text.len() >= max_string then return
+
+        if c < 0x80
+            self.text.push(u8(c))
+        else
+            encode_utf8(c, self.text)
+    end put
+
+    private enter(*self, s: State)
+        self.state = s
+
+        if s == Escape || s == CsiEntry || s == DcsEntry then self.clear()
+
+        if s == OscString || s == DcsEntry then self.text.clear()
+
+    /** Feeds one code point. */
+    advance(*self, c: u32) -> Action
+        // The transitions from anywhere. Inside a string, ESC may begin its ST.
+        if c == 0x18 || c == 0x1A
+            self.enter(Ground)
+            return Execute(c)
+
+        if c == 0x1B
+            val s = self.state
+
+            if s == OscString || s == DcsPassthrough || s == DcsIgnore || s == SosPmApcString
+                self.from_string = s
+            else
+                self.from_string = Ground
+
+            self.enter(Escape)
+            return NoAction
+
+        if c >= 0x80 && c <= 0x9F then return self.c1(c)
+
+        self.state match
+            Ground -> self.ground(c)
+            Escape -> self.escape(c)
+            EscapeIntermediate -> self.escape_intermediate(c)
+            CsiEntry -> self.csi_entry(c)
+            CsiParam -> self.csi_param(c)
+            CsiIntermediate -> self.csi_intermediate(c)
+            CsiIgnore -> self.csi_ignore(c)
+            DcsEntry -> self.dcs_entry(c)
+            DcsParam -> self.dcs_param(c)
+            DcsIntermediate -> self.dcs_intermediate(c)
+            DcsPassthrough -> self.dcs_passthrough(c)
+            DcsIgnore -> self.string_ignore(c)
+            OscString -> self.osc_string(c)
+            SosPmApcString -> self.string_ignore(c)
+    end advance
+
+    // An 8-bit control arriving as its code point: the ones that open something open it, ST ends a
+    // string, and the rest execute -- from any state, as the anywhere transitions say.
+    private c1(*self, c: u32) -> Action
+        if c == 0x9C
+            val s = self.state
+
+            self.enter(Ground)
+
+            if s == OscString then return Osc
+            if s == DcsPassthrough then return Dcs(self.dcs_final)
+
+            return NoAction
+
+        if c == 0x90
+            self.enter(DcsEntry)
+            return NoAction
+
+        if c == 0x9B
+            self.enter(CsiEntry)
+            return NoAction
+
+        if c == 0x9D
+            self.enter(OscString)
+            return NoAction
+
+        if c == 0x98 || c == 0x9E || c == 0x9F
+            self.enter(SosPmApcString)
+            return NoAction
+
+        self.enter(Ground)
+        Execute(c)
+    end c1
+
+    private ground(*self, c: u32) -> Action
+        if c < 0x20 then Execute(c) else if c == 0x7F then NoAction else Print(c)
+
+    private escape(*self, c: u32) -> Action
+        // The `\` of an ST that ends a string.
+        if c == 0x5C && self.from_string != Ground
+            val s = self.from_string
+
+            self.from_string = Ground
+            self.enter(Ground)
+
+            if s == OscString then return Osc
+            if s == DcsPassthrough then return Dcs(self.dcs_final)
+
+            return NoAction
+
+        self.from_string = Ground
+
+        if c < 0x20 then return Execute(c)
+        if c == 0x7F then return NoAction
+
+        if c >= 0x20 && c <= 0x2F
+            self.collect(c)
+            self.state = EscapeIntermediate
+            return NoAction
+
+        if c == 0x5B
+            self.enter(CsiEntry)
+            return NoAction
+
+        if c == 0x5D
+            self.enter(OscString)
+            return NoAction
+
+        if c == 0x50
+            self.enter(DcsEntry)
+            return NoAction
+
+        if c == 0x58 || c == 0x5E || c == 0x5F
+            self.enter(SosPmApcString)
+            return NoAction
+
+        self.enter(Ground)
+        Esc(u8(c))
+    end escape
+
+    private escape_intermediate(*self, c: u32) -> Action
+        if c < 0x20 then return Execute(c)
+        if c == 0x7F then return NoAction
+
+        if c <= 0x2F
+            self.collect(c)
+            return NoAction
+
+        self.enter(Ground)
+
+        if self.overflow then NoAction else Esc(u8(c))
+    end escape_intermediate
+
+    private csi_entry(*self, c: u32) -> Action
+        if c < 0x20 then return Execute(c)
+        if c == 0x7F then return NoAction
+
+        if c >= 0x3C && c <= 0x3F
+            self.marker = u8(c)
+            self.state = CsiParam
+            return NoAction
+
+        self.csi_param(c)
+    end csi_entry
+
+    private csi_param(*self, c: u32) -> Action
+        if c < 0x20 then return Execute(c)
+        if c == 0x7F then return NoAction
+
+        if c >= 0x30 && c <= 0x39
+            self.state = CsiParam
+            self.digit(c)
+            return NoAction
+
+        if c == 0x3A || c == 0x3B
+            self.state = CsiParam
+            self.separator(c)
+            return NoAction
+
+        // A marker anywhere but first makes the sequence meaningless.
+        if c >= 0x3C && c <= 0x3F
+            self.state = CsiIgnore
+            return NoAction
+
+        self.csi_intermediate(c)
+    end csi_param
+
+    private csi_intermediate(*self, c: u32) -> Action
+        if c < 0x20 then return Execute(c)
+        if c == 0x7F then return NoAction
+
+        if c >= 0x20 && c <= 0x2F
+            self.collect(c)
+            self.state = CsiIntermediate
+            return NoAction
+
+        if c >= 0x30 && c <= 0x3F
+            self.state = CsiIgnore
+            return NoAction
+
+        self.enter(Ground)
+
+        if self.overflow || c > 0x7E then NoAction else Csi(u8(c))
+    end csi_intermediate
+
+    private csi_ignore(*self, c: u32) -> Action
+        if c < 0x20 then return Execute(c)
+
+        if c >= 0x40 && c <= 0x7E then self.enter(Ground)
+
+        NoAction
+    end csi_ignore
+
+    // A DCS is read like a CSI, and its final byte opens the passthrough the data comes in.
+    private dcs_entry(*self, c: u32) -> Action
+        if c < 0x20 || c == 0x7F then return NoAction
+
+        if c >= 0x3C && c <= 0x3F
+            self.marker = u8(c)
+            self.state = DcsParam
+            return NoAction
+
+        self.dcs_param(c)
+    end dcs_entry
+
+    private dcs_param(*self, c: u32) -> Action
+        if c < 0x20 || c == 0x7F then return NoAction
+
+        if c >= 0x30 && c <= 0x39
+            self.state = DcsParam
+            self.digit(c)
+            return NoAction
+
+        if c == 0x3A || c == 0x3B
+            self.state = DcsParam
+            self.separator(c)
+            return NoAction
+
+        if c >= 0x3C && c <= 0x3F
+            self.state = DcsIgnore
+            return NoAction
+
+        self.dcs_intermediate(c)
+    end dcs_param
+
+    private dcs_intermediate(*self, c: u32) -> Action
+        if c < 0x20 || c == 0x7F then return NoAction
+
+        if c >= 0x20 && c <= 0x2F
+            self.collect(c)
+            self.state = DcsIntermediate
+            return NoAction
+
+        if c >= 0x30 && c <= 0x3F
+            self.state = DcsIgnore
+            return NoAction
+
+        self.dcs_final = u8(c)
+        self.text.clear()
+        self.state = if self.overflow then DcsIgnore else DcsPassthrough
+        NoAction
+    end dcs_intermediate
+
+    private dcs_passthrough(*self, c: u32) -> Action
+        if c != 0x7F then self.put(c)
+
+        NoAction
+
+    private string_ignore(*self, c: u32) -> Action = NoAction
+
+    private osc_string(*self, c: u32) -> Action
+        // BEL ends an OSC as ST does: xterm accepts it, and most programs send it.
+        if c == 0x07
+            self.enter(Ground)
+            return Osc
+
+        if c >= 0x20 then self.put(c)
+
+        NoAction
+    end osc_string

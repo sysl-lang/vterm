@@ -1,0 +1,214 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// Clickable links: OSC 8 hyperlinks, carried on the cells' pens, and plain http/https URLs found in
+// the text -- over logical lines, so a URL the terminal wrapped is one link. Detection runs only for
+// the rows a view asks about, never per byte.
+
+/** A link on one view row: columns `start` up to (not including) `end`. Every piece of one link
+ * (a wrapped URL, an OSC 8 link with one `id=`) has the same `id`, so a view can underline them all
+ * on hover.
+ */
+struct LinkSpan derives Eq
+    row: int
+    start: int
+    end: int
+    uri: string
+    id: u64
+
+impl Terminal
+    /** The links on the view's row `i`, OSC 8 ones first; a detected URL overlapping one is left out. */
+    links_on_row(self, i: int) -> Buf[LinkSpan]
+        val out: Buf[LinkSpan] = buf()
+        val r = self.visible_row(i)
+        var x = 0
+
+        while x < self.cols
+            val l = r.cells[usize(x)].pen.link
+
+            if l == 0
+                x += 1
+                continue
+
+            var e = x
+
+            while e < self.cols && r.cells[usize(e)].pen.link == l
+                e += 1
+
+            out.push(LinkSpan(i, x, e, self.uris[usize(l - 1)], self.osc_link_id(l)))
+            x = e
+
+        val osc_count = out.len()
+
+        for s in self.detect_urls(self.view_line(i))
+            var clash = false
+
+            for k in 0..<osc_count
+                if out[k].start < s.end && s.start < out[k].end then clash = true
+
+            if !clash then out.push(LinkSpan(i, s.start, s.end, s.uri, s.id))
+
+        out
+    end links_on_row
+
+    /** The link under the view's row `i`, column `x`, if any. */
+    link_at(self, i: int, x: int) -> Option[LinkSpan]
+        for s in self.links_on_row(i)
+            if x >= s.start && x < s.end then return Some(s)
+
+        None
+
+    // Links sharing an `id=` (and URI) are one link: the id is the first such link's number.
+    private[vterm] osc_link_id(self, l: u32) -> u64
+        val id = self.link_ids[usize(l - 1)]
+
+        if id.len == 0 then return u64(l)
+
+        for k in 0..<l - 1
+            if self.link_ids[usize(k)] == id && self.uris[usize(k)] == self.uris[usize(l - 1)]
+                return u64(k + 1)
+
+        u64(l)
+    end osc_link_id
+
+    // The URLs touching line `a`, as spans on that line (`row` is filled by the caller).
+    private[vterm] detect_urls(self, a: int) -> Buf[LinkSpan]
+        val out: Buf[LinkSpan] = buf()
+        var first = a
+
+        while first > 0 && self.line(first - 1).wrapped
+            first -= 1
+
+        var last = a
+
+        while last < self.line_count() - 1 && self.line(last).wrapped
+            last += 1
+
+        // The logical line's characters, with where each sits.
+        val cps: Buf[u32] = buf()
+        val lines: Buf[int] = buf()
+        val cols: Buf[int] = buf()
+
+        for l in first..last
+            val r = self.line(l)
+
+            for x in 0..<int(r.cells.len())
+                val c = r.cells[usize(x)]
+
+                if c.width == 0 then continue
+
+                cps.push(if c.cp == 0 then 0x20 else c.cp)
+                lines.push(l)
+                cols.push(x)
+
+        var i = 0
+        val n = int(cps.len())
+
+        while i < n
+            val skip = scheme_at(cps, i)
+
+            if skip == 0
+                i += 1
+                continue
+
+            var e = i + skip
+
+            while e < n && url_char(cps[usize(e)])
+                e += 1
+
+            e = trim_url_end(cps, i + skip, e)
+
+            if e > i + skip
+                val uri: Buf[u8] = buf()
+
+                for k in i..<e
+                    encode_utf8(cps[usize(k)], uri)
+
+                val text = from_utf8_unchecked(uri.view())
+                val id = (u64(1) << 63) | (u64(lines[usize(i)]) << 16) | u64(cols[usize(i)])
+                var k = i
+
+                while k < e
+                    if lines[usize(k)] == a
+                        val s = cols[usize(k)]
+                        var t = k
+
+                        while t < e && lines[usize(t)] == a
+                            t += 1
+
+                        val last_col = cols[usize(t - 1)]
+                        val w = if self.line(a).cells[usize(last_col)].width == 2 then 2 else 1
+
+                        out.push(LinkSpan(0, s, last_col + w, text, id))
+                        k = t
+                    else
+                        k += 1
+
+            i = if e > i + skip then e else i + skip
+
+        out
+    end detect_urls
+
+// `http://` or `https://` starting at `i`, not glued to a word before it: its length, or 0.
+private scheme_at(cps: Buf[u32], i: int) -> int
+    if i > 0 && word_char(cps[usize(i - 1)]) then return 0
+
+    if matches(cps, i, "https://") then return 8
+    if matches(cps, i, "http://") then return 7
+
+    0
+end scheme_at
+
+private matches(cps: Buf[u32], i: int, s: string) -> bool
+    if i + int(s.len) > int(cps.len()) then return false
+
+    for k in 0..<int(s.len)
+        val c = cps[usize(i + k)]
+        val lower = if c >= 0x41 && c <= 0x5A then c + 32 else c
+
+        if lower != u32(s.bytes[usize(k)]) then return false
+
+    true
+end matches
+
+private word_char(c: u32) -> bool = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+
+// RFC 3986's unreserved and reserved characters and `%`, plus any non-ASCII character (an IRI).
+private url_char(c: u32) -> bool
+    if c > 0x7F then return c != 0xA0 && c != 0x3000
+    if word_char(c) then return true
+
+    c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E || c == 0x3A || c == 0x2F || c == 0x3F ||
+        c == 0x23 || c == 0x5B || c == 0x5D || c == 0x40 || c == 0x21 || c == 0x24 || c == 0x26 ||
+        c == 0x27 || c == 0x28 || c == 0x29 || c == 0x2A || c == 0x2B || c == 0x2C || c == 0x3B ||
+        c == 0x3D || c == 0x25
+end url_char
+
+// The end of a URL with sentence punctuation after it dropped: trailing `.,;:!?'"` always, and a
+// closing `)` or `]` when the URL holds no opener for it.
+private trim_url_end(cps: Buf[u32], from: int, to: int) -> int
+    var e = to
+
+    while e > from
+        val c = cps[usize(e - 1)]
+
+        if c == 0x2E || c == 0x2C || c == 0x3B || c == 0x3A || c == 0x21 || c == 0x3F || c == 0x27 ||
+           c == 0x22
+            e -= 1
+        else if c == 0x29 || c == 0x5D
+            val open: u32 = if c == 0x29 then 0x28 else 0x5B
+            var opens = 0
+            var closes = 0
+
+            for k in from..<e
+                if cps[usize(k)] == open then opens += 1
+                if cps[usize(k)] == c then closes += 1
+
+            if closes > opens then e -= 1 else return e
+        else
+            return e
+
+    e
+end trim_url_end

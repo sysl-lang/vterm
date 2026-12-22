@@ -1,0 +1,26 @@
+// A terminal emulator core for sysl: an xterm parser, a screen with scrollback and reflow, link
+// detection (OSC 8 and plain URLs, wrapped ones included) and key, mouse and paste encoding.
+//
+// The parser and the screen are pure -- fed bytes, answering cells -- so a view drives them from any
+// event loop, and every behaviour is tested by feeding bytes and reading the grid. See
+// `docs/design.md`.
+//
+//     dependencies {
+//       vterm { git = "github.com/sysl-lang/vterm", version = "0.1.0" }
+//     }
+//
+// The module a program imports is `sh.sysl.vterm`.
+
+package {
+  name    = "vterm"
+  version = "0.1.0"
+
+  // The compiler this was written and tested with.
+  sysl = "0.22.0"
+}
+
+// The grid, the scrollback and the link table grow with what the program writes. Nothing here
+// opens, reads or writes anything: the bytes come from, and the replies go to, the caller.
+requires {
+  heap = true
+}

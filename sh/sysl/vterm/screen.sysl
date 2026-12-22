@@ -1,0 +1,117 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+
+// The grid: rows of cells, the two screens, the scrollback ring, and the operations every control
+// function is written in terms of -- writing a character, scrolling a region, erasing a range.
+
+/** One line of the grid. `wrapped` is set where the line's last column was written and the next
+ * character carried onto the line below, which is what joins lines into one logical line.
+ */
+struct Row
+    cells: Buf[Cell]
+    wrapped: bool
+
+blank_row(cols: int, pen: Pen) -> Row
+    val cells: Buf[Cell] = buf()
+
+    for _ in 0..<cols
+        cells.push(blank_cell(pen))
+
+    Row(cells, false)
+end blank_row
+
+/** What DECSC saves and DECRC restores. */
+struct Saved
+    x: int
+    y: int
+    pen: Pen
+    origin: bool
+    pending: bool
+    g0: u8
+    g1: u8
+    gl: int
+
+fresh_saved() -> Saved = Saved(0, 0, plain_pen(), false, false, 0x42, 0x42, 0)
+
+/** The scrollback: rows scrolled off the top of the primary screen, oldest first, in a ring. */
+struct Scrollback
+    rows: Buf[Row]
+    head: usize
+    cap: usize
+
+impl Scrollback
+    len(self) -> int = int(self.rows.len())
+
+    /** The `i`th row kept, 0 being the oldest. */
+    at(self, i: int) -> Row = self.rows[(self.head + usize(i)) % self.rows.len()]
+
+    push(*self, r: Row)
+        if self.cap == 0 then return
+
+        if self.rows.len() < self.cap
+            self.rows.push(r)
+        else
+            self.rows[self.head] = r
+            self.head = (self.head + 1) % self.cap
+
+    /** The newest row, taken back out (a screen growing taller pulls rows back down). */
+    pop_newest(*self) -> Option[Row]
+        val n = self.rows.len()
+
+        if n == 0 then return None
+
+        val i = (self.head + n - 1) % n
+        val r = self.rows[i]
+
+        // Unroll the ring into order first, so the newest is the last and a pop removes it.
+        if self.head != 0
+            val ordered: Buf[Row] = buf()
+
+            for k in 0..<n
+                ordered.push(self.rows[(self.head + k) % n])
+
+            self.rows = ordered
+            self.head = 0
+
+        self.rows.pop()
+        Some(r)
+    end pop_newest
+
+    clear(*self)
+        self.rows.clear()
+        self.head = 0
+
+/** The mouse reporting a program asked for (xterm's 9, 1000, 1002 and 1003). */
+enum MouseTracking
+    NoTracking
+    X10
+    Normal
+    ButtonEvent
+    AnyEvent
+
+/** How mouse reports are encoded (xterm's default, 1005, 1006 and 1015). */
+enum MouseEncoding
+    DefaultEncoding
+    Utf8Encoding
+    SgrEncoding
+    UrxvtEncoding
+
+/** The modes a program sets that change what the terminal does or sends. */
+struct Modes
+    insert: bool
+    origin: bool
+    autowrap: bool
+    cursor_keys_app: bool
+    keypad_app: bool
+    cursor_visible: bool
+    reverse_video: bool
+    bracketed_paste: bool
+    focus_events: bool
+    newline: bool
+    mouse: MouseTracking
+    mouse_encoding: MouseEncoding
+end Modes
+
+default_modes() -> Modes = Modes(false, false, true, false, false, true, false, false, false, false,
+                                 NoTracking, DefaultEncoding)

@@ -1,0 +1,66 @@
+module sh.sysl.vterm
+
+import sysl.buf.Buf
+
+/** A UTF-8 decoder that is fed bytes in whatever pieces a read returns them.
+ *
+ * Malformed input becomes U+FFFD once per *maximal subpart* (Unicode 15, section 3.9, "U+FFFD
+ * Substitution of Maximal Subparts"): a lead byte followed by a byte that cannot continue it gives
+ * one U+FFFD and the offending byte is read again as the start of something new. Overlong forms,
+ * surrogates and anything above U+10FFFF are refused at the byte where they become impossible,
+ * through the narrowed range Table 3-7 gives the second byte.
+ */
+struct Utf8
+    cp: u32
+    need: u8
+    lo: u8
+    hi: u8
+
+utf8() -> Utf8 = Utf8(0, 0, 0x80, 0xBF)
+
+impl Utf8
+    /** Feeds one byte, pushing every code point it completes (zero, one or two) onto `out`. */
+    push(*self, b: u8, out: Buf[u32])
+        if self.need > 0
+            if b >= self.lo && b <= self.hi
+                self.cp = (self.cp << 6) | u32(b & 0x3F)
+                self.need -= 1
+                self.lo = 0x80
+                self.hi = 0xBF
+
+                if self.need == 0 then out.push(self.cp)
+
+                return
+
+            // The sequence ended early: one replacement for it, and this byte starts afresh.
+            self.need = 0
+            self.lo = 0x80
+            self.hi = 0xBF
+            out.push(0xFFFD)
+
+        if b < 0x80
+            out.push(u32(b))
+        else if b >= 0xC2 && b <= 0xDF
+            self.start(u32(b & 0x1F), 1, 0x80, 0xBF)
+        else if b >= 0xE0 && b <= 0xEF
+            val lo: u8 = if b == 0xE0 then 0xA0 else 0x80
+            val hi: u8 = if b == 0xED then 0x9F else 0xBF
+
+            self.start(u32(b & 0x0F), 2, lo, hi)
+        else if b >= 0xF0 && b <= 0xF4
+            val lo: u8 = if b == 0xF0 then 0x90 else 0x80
+            val hi: u8 = if b == 0xF4 then 0x8F else 0xBF
+
+            self.start(u32(b & 0x07), 3, lo, hi)
+        else
+            out.push(0xFFFD)
+    end push
+
+    private start(*self, cp: u32, need: u8, lo: u8, hi: u8)
+        self.cp = cp
+        self.need = need
+        self.lo = lo
+        self.hi = hi
+
+    /** Whether a sequence is part-way through, which the next bytes will finish or refuse. */
+    pending(self) -> bool = self.need > 0

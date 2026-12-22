@@ -1,0 +1,642 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// The control functions: what each C0 control, escape sequence, CSI sequence and OSC string does
+// to the screen. ECMA-48 names the standard ones and the xterm control sequences document the
+// private ones; the comment on each case names the function.
+
+impl Terminal
+    private[vterm] execute(*self, c: u32)
+        if c == 0x07
+            self.bells += 1
+        else if c == 0x08
+            // BS: left one, stopping at the margin; a pending wrap is cancelled, not undone.
+            if self.pending
+                self.pending = false
+            else if self.x > 0
+                self.x -= 1
+        else if c == 0x09
+            self.tab_forward(1)
+        else if c == 0x0A || c == 0x0B || c == 0x0C
+            self.index()
+
+            if self.modes.newline then self.x = 0
+
+            self.pending = false
+        else if c == 0x0D
+            self.x = 0
+            self.pending = false
+        else if c == 0x0E
+            self.gl = 1
+        else if c == 0x0F
+            self.gl = 0
+        else if c == 0x84
+            self.index()
+            self.pending = false
+        else if c == 0x85
+            self.index()
+            self.x = 0
+            self.pending = false
+        else if c == 0x88
+            self.tabs[usize(self.x)] = true
+        else if c == 0x8D
+            self.reverse_index()
+    end execute
+
+    private[vterm] tab_forward(*self, n: int)
+        var k = n
+
+        while k > 0 && self.x < self.cols - 1
+            self.x += 1
+
+            while self.x < self.cols - 1 && !self.tabs[usize(self.x)]
+                self.x += 1
+
+            k -= 1
+
+        self.pending = false
+    end tab_forward
+
+    private[vterm] tab_back(*self, n: int)
+        var k = n
+
+        while k > 0 && self.x > 0
+            self.x -= 1
+
+            while self.x > 0 && !self.tabs[usize(self.x)]
+                self.x -= 1
+
+            k -= 1
+
+        self.pending = false
+    end tab_back
+
+    private[vterm] esc(*self, f: u8)
+        val i = self.parser.intermediate()
+
+        if i == 0x28 || i == 0x29
+            // SCS: G0 (`(`) or G1 (`)`) designated; `0` is DEC special graphics, anything else ASCII.
+            val set: u8 = if f == 0x30 then 0x30 else 0x42
+
+            if i == 0x28 then self.g0 = set else self.g1 = set
+
+            return
+
+        if i == 0x23
+            if f == 0x38 then self.alignment()
+
+            return
+
+        if i != 0 then return
+
+        if f == 0x37
+            self.save_cursor()
+        else if f == 0x38
+            self.restore_cursor()
+        else if f == 0x44
+            self.execute(0x84)
+        else if f == 0x45
+            self.execute(0x85)
+        else if f == 0x48
+            self.execute(0x88)
+        else if f == 0x4D
+            self.reverse_index()
+        else if f == 0x63
+            self.full_reset()
+        else if f == 0x3D
+            self.modes.keypad_app = true
+        else if f == 0x3E
+            self.modes.keypad_app = false
+    end esc
+
+    // DECALN: the screen filled with `E`, the margins reset and the cursor home -- vttest's test
+    // pattern for the screen's edges.
+    private[vterm] alignment(*self)
+        self.top = 0
+        self.bottom = self.rows - 1
+
+        for y in 0..<self.rows
+            val r = self.row(y)
+
+            for x in 0..<self.cols
+                r.cells[usize(x)] = Cell(0x45, 0, 1, plain_pen())
+
+        self.modes.origin = false
+        self.move_to(0, 0)
+    end alignment
+
+    /** RIS: everything as a new terminal has it, the scrollback included. */
+    full_reset(*self)
+        if self.on_alt then self.use_alt(false, false)
+
+        self.grid = screen_rows(self.rows, self.cols)
+        self.other = screen_rows(self.rows, self.cols)
+        self.scrollback.clear()
+        self.soft_reset()
+        self.saved = fresh_saved()
+        self.saved_other = fresh_saved()
+        self.uris.clear()
+        self.link_ids.clear()
+        self.marks.clear()
+        self.title = ""
+        self.view_offset = 0
+        self.reset_tabs()
+        self.x = 0
+        self.y = 0
+    end full_reset
+
+    // DECSTR: the modes and the pen reset, the screen left alone.
+    private[vterm] soft_reset(*self)
+        self.modes = default_modes()
+        self.pen = plain_pen()
+        self.top = 0
+        self.bottom = self.rows - 1
+        self.g0 = 0x42
+        self.g1 = 0x42
+        self.gl = 0
+        self.pending = false
+        self.cursor_style = 0
+
+    private[vterm] csi(*self, f: u8)
+        val p = self.parser
+        val m = p.marker
+        val i = p.intermediate()
+        val n = int(p.param(0, 1))
+        val count = if n == 0 then 1 else n
+
+        if m == 0x3F
+            if f == 0x68 then self.private_modes(true)
+            if f == 0x6C then self.private_modes(false)
+            if f == 0x4A then self.erase_display(int(p.param(0, 0)))
+            if f == 0x4B then self.erase_line(int(p.param(0, 0)))
+
+            return
+
+        if m == 0x3E
+            // Secondary DA: a VT220-class terminal, version 10.
+            if f == 0x63 && p.param(0, 0) == 0 then self.reply("\x1b[>1;10;0c")
+
+            return
+
+        if m != 0 then return
+
+        if i == 0x20
+            if f == 0x71 then self.cursor_style = int(p.param(0, 0))
+
+            return
+
+        if i == 0x21
+            if f == 0x70 then self.soft_reset()
+
+            return
+
+        if i != 0 then return
+
+        if f == 0x40
+            self.shift_right(self.y, self.x, count)
+        else if f == 0x41
+            self.move_to(self.x, if self.y < self.top then self.y - count else max(self.y - count, self.top))
+        else if f == 0x42 || f == 0x65
+            self.move_to(self.x, if self.y > self.bottom then self.y + count else min(self.y + count, self.bottom))
+        else if f == 0x43 || f == 0x61
+            self.move_to(self.x + count, self.y)
+        else if f == 0x44
+            self.move_to(self.x - count, self.y)
+        else if f == 0x45
+            self.move_to(0, if self.y > self.bottom then self.y + count else min(self.y + count, self.bottom))
+        else if f == 0x46
+            self.move_to(0, if self.y < self.top then self.y - count else max(self.y - count, self.top))
+        else if f == 0x47 || f == 0x60
+            self.move_to(count - 1, self.y)
+        else if f == 0x48 || f == 0x66
+            val row = int(p.param(0, 1))
+            val col = int(p.param(1, 1))
+            val base = if self.modes.origin then self.top else 0
+
+            self.move_to(max(col, 1) - 1, base + max(row, 1) - 1)
+        else if f == 0x49
+            self.tab_forward(count)
+        else if f == 0x4A
+            self.erase_display(int(p.param(0, 0)))
+        else if f == 0x4B
+            self.erase_line(int(p.param(0, 0)))
+        else if f == 0x4C
+            self.insert_lines(count)
+        else if f == 0x4D
+            self.delete_lines(count)
+        else if f == 0x50
+            self.shift_left(self.y, self.x, min(count, self.cols - self.x))
+            self.pending = false
+        else if f == 0x53
+            self.scroll_up(count)
+        else if f == 0x54
+            self.scroll_down(count)
+        else if f == 0x58
+            self.erase_cells(self.y, self.x, self.x + count)
+            self.pending = false
+        else if f == 0x5A
+            self.tab_back(count)
+        else if f == 0x62
+            self.repeat(count)
+        else if f == 0x63
+            // Primary DA: a VT220 with ANSI colour (xterm's answer).
+            if p.param(0, 0) == 0 then self.reply("\x1b[?62;22c")
+        else if f == 0x64
+            val base = if self.modes.origin then self.top else 0
+
+            self.move_to(self.x, base + count - 1)
+        else if f == 0x67
+            val k = p.param(0, 0)
+
+            if k == 0 then self.tabs[usize(self.x)] = false
+
+            if k == 3
+                for t in 0..<self.cols
+                    self.tabs[usize(t)] = false
+        else if f == 0x68
+            if p.param(0, 0) == 4 then self.modes.insert = true
+            if p.param(0, 0) == 20 then self.modes.newline = true
+        else if f == 0x6C
+            if p.param(0, 0) == 4 then self.modes.insert = false
+            if p.param(0, 0) == 20 then self.modes.newline = false
+        else if f == 0x6D
+            self.sgr()
+        else if f == 0x6E
+            val k = p.param(0, 0)
+
+            if k == 5 then self.reply("\x1b[0n")
+            if k == 6 then self.report_cursor()
+        else if f == 0x72
+            val t = int(p.param(0, 1))
+            val b = int(p.param(1, u32(self.rows)))
+            val top = max(t, 1) - 1
+            val bottom = if b == 0 || b > self.rows then self.rows - 1 else b - 1
+
+            // DECSTBM: a region of at least two lines, then the cursor home.
+            if top < bottom
+                self.top = top
+                self.bottom = bottom
+                self.move_to(0, if self.modes.origin then top else 0)
+        else if f == 0x73
+            self.save_cursor()
+        else if f == 0x75
+            self.restore_cursor()
+    end csi
+
+    private[vterm] reply(*self, s: string) = self.replies.extend(s.bytes)
+
+    // CPR: the cursor's row and column, 1-based, relative to the region under origin mode.
+    private[vterm] report_cursor(*self)
+        val row = if self.modes.origin then self.y - self.top + 1 else self.y + 1
+        val out: Buf[u8] = buf()
+
+        out.extend("\x1b[".bytes)
+        push_decimal(out, row)
+        out.push(0x3B)
+        push_decimal(out, self.x + 1)
+        out.push(0x52)
+        self.replies.extend(out.view())
+    end report_cursor
+
+    // REP: the last character printed, again `n` times.
+    private[vterm] repeat(*self, n: int)
+        var x = if self.pending then self.x else self.x - 1
+
+        if x < 0 then return
+
+        val r = self.row(self.y)
+
+        if r.cells[usize(x)].width == 0 && x > 0 then x -= 1
+
+        val c = r.cells[usize(x)].cp
+
+        if c == 0 then return
+
+        for _ in 0..<min(n, 65535)
+            self.print(c)
+    end repeat
+
+    private[vterm] erase_display(*self, k: int)
+        if k == 0
+            self.erase_cells(self.y, self.x, self.cols)
+            self.grid[usize(self.y)].wrapped = false
+            self.erase_rows(self.y + 1, self.rows)
+        else if k == 1
+            self.erase_rows(0, self.y)
+            self.erase_cells(self.y, 0, self.x + 1)
+        else if k == 2
+            self.erase_rows(0, self.rows)
+        else if k == 3
+            // xterm's ED 3: the scrollback goes, the screen stays.
+            self.scrollback.clear()
+            self.view_offset = 0
+
+        self.pending = false
+    end erase_display
+
+    private[vterm] erase_line(*self, k: int)
+        if k == 0
+            self.erase_cells(self.y, self.x, self.cols)
+            self.grid[usize(self.y)].wrapped = false
+        else if k == 1
+            self.erase_cells(self.y, 0, self.x + 1)
+        else if k == 2
+            self.erase_cells(self.y, 0, self.cols)
+            self.grid[usize(self.y)].wrapped = false
+
+        self.pending = false
+    end erase_line
+
+    // IL and DL work inside the region only, from the cursor's line, and move the cursor to the
+    // left margin; outside the region they do nothing.
+    private[vterm] insert_lines(*self, n: int)
+        if self.y < self.top || self.y > self.bottom then return
+
+        val saved = self.top
+
+        self.top = self.y
+        self.scroll_down(n)
+        self.top = saved
+        self.x = 0
+        self.pending = false
+
+    private[vterm] delete_lines(*self, n: int)
+        if self.y < self.top || self.y > self.bottom then return
+
+        val saved = self.top
+        val on_alt = self.on_alt
+
+        // A deletion never feeds the scrollback, even of the screen's top line.
+        self.on_alt = true
+        self.top = self.y
+        self.scroll_up(n)
+        self.top = saved
+        self.on_alt = on_alt
+        self.x = 0
+        self.pending = false
+    end delete_lines
+
+    private[vterm] private_modes(*self, on: bool)
+        val p = self.parser
+
+        for k in 0..<p.param_count()
+            val mode = p.param(k, 0)
+
+            if mode == 1
+                self.modes.cursor_keys_app = on
+            else if mode == 5
+                self.modes.reverse_video = on
+            else if mode == 6
+                self.modes.origin = on
+                self.move_to(0, if on then self.top else 0)
+            else if mode == 7
+                self.modes.autowrap = on
+
+                if !on then self.pending = false
+            else if mode == 9
+                self.modes.mouse = if on then X10 else NoTracking
+            else if mode == 25
+                self.modes.cursor_visible = on
+            else if mode == 1000
+                self.modes.mouse = if on then Normal else NoTracking
+            else if mode == 1002
+                self.modes.mouse = if on then ButtonEvent else NoTracking
+            else if mode == 1003
+                self.modes.mouse = if on then AnyEvent else NoTracking
+            else if mode == 1004
+                self.modes.focus_events = on
+            else if mode == 1005
+                self.modes.mouse_encoding = if on then Utf8Encoding else DefaultEncoding
+            else if mode == 1006
+                self.modes.mouse_encoding = if on then SgrEncoding else DefaultEncoding
+            else if mode == 1015
+                self.modes.mouse_encoding = if on then UrxvtEncoding else DefaultEncoding
+            else if mode == 47 || mode == 1047
+                if !on && mode == 1047 && self.on_alt then self.erase_rows(0, self.rows)
+
+                self.use_alt(on, false)
+            else if mode == 1048
+                if on then self.save_cursor() else self.restore_cursor()
+            else if mode == 1049
+                // Save the cursor, then the cleared alternate screen; and back, then restore.
+                if on
+                    self.save_cursor()
+                    self.use_alt(true, true)
+                    self.saved = self.saved_other
+                else
+                    self.use_alt(false, false)
+                    self.restore_cursor()
+            else if mode == 2004
+                self.modes.bracketed_paste = on
+    end private_modes
+
+    // -- SGR ---------------------------------------------------------------------------------------
+
+    private[vterm] sgr(*self)
+        val p = self.parser
+        val n = p.param_count()
+
+        if n == 0
+            self.pen = Pen(Default, Default, Default, 0, self.pen.link)
+            return
+
+        var k: usize = 0
+
+        while k < n
+            val v = p.param(k, 0)
+            var used: usize = 1
+
+            // A parameter's own sub-parameters (`4:3`, `38:2::r:g:b`) belong to it.
+            var subs: usize = 0
+
+            while k + 1 + subs < n && p.is_sub(k + 1 + subs)
+                subs += 1
+
+            if v == 0
+                self.pen = Pen(Default, Default, Default, 0, self.pen.link)
+            else if v == 1
+                self.set_flag(bold, true)
+            else if v == 2
+                self.set_flag(dim, true)
+            else if v == 3
+                self.set_flag(italic, true)
+            else if v == 4
+                val style = if subs > 0 then p.param(k + 1, 1) else 1
+
+                self.pen.flags &= ~(underline | double_underline | curly_underline)
+
+                if style == 1 then self.set_flag(underline, true)
+                if style == 2 then self.set_flag(double_underline, true)
+                if style >= 3 then self.set_flag(curly_underline, true)
+            else if v == 5 || v == 6
+                self.set_flag(blink, true)
+            else if v == 7
+                self.set_flag(inverse, true)
+            else if v == 8
+                self.set_flag(hidden, true)
+            else if v == 9
+                self.set_flag(strike, true)
+            else if v == 21
+                self.pen.flags &= ~(underline | curly_underline)
+                self.set_flag(double_underline, true)
+            else if v == 22
+                self.set_flag(bold | dim, false)
+            else if v == 23
+                self.set_flag(italic, false)
+            else if v == 24
+                self.set_flag(underline | double_underline | curly_underline, false)
+            else if v == 25
+                self.set_flag(blink, false)
+            else if v == 27
+                self.set_flag(inverse, false)
+            else if v == 28
+                self.set_flag(hidden, false)
+            else if v == 29
+                self.set_flag(strike, false)
+            else if v >= 30 && v <= 37
+                self.pen.fg = Indexed(u8(v - 30))
+            else if v == 39
+                self.pen.fg = Default
+            else if v >= 40 && v <= 47
+                self.pen.bg = Indexed(u8(v - 40))
+            else if v == 49
+                self.pen.bg = Default
+            else if v == 53
+                self.set_flag(overline, true)
+            else if v == 55
+                self.set_flag(overline, false)
+            else if v == 59
+                self.pen.ul = Default
+            else if v >= 90 && v <= 97
+                self.pen.fg = Indexed(u8(v - 90 + 8))
+            else if v >= 100 && v <= 107
+                self.pen.bg = Indexed(u8(v - 100 + 8))
+            else if v == 38 || v == 48 || v == 58
+                val (c, took) = extended_color(p, k, subs)
+
+                if v == 38 then self.pen.fg = c
+                if v == 48 then self.pen.bg = c
+                if v == 58 then self.pen.ul = c
+
+                used = took
+
+            if subs > 0 && used == 1 then used = 1 + subs
+
+            k += used
+        end while
+    end sgr
+
+    private[vterm] set_flag(*self, f: u16, on: bool)
+        if on then self.pen.flags |= f else self.pen.flags &= ~f
+
+    // -- OSC ---------------------------------------------------------------------------------------
+
+    private[vterm] osc(*self)
+        val s = self.parser.string()
+        var semi = 0
+
+        while semi < int(s.len) && s[usize(semi)] != 0x3B
+            semi += 1
+
+        var code = 0
+
+        for i in 0..<semi
+            val d = s[usize(i)]
+
+            if d < 0x30 || d > 0x39 then return
+
+            code = code * 10 + int(d - 0x30)
+
+        val rest = if semi < int(s.len) then s[usize(semi + 1)..] else s[s.len..]
+
+        if code == 0 || code == 2
+            self.title = from_utf8_unchecked(rest)
+        else if code == 8
+            self.osc_link(rest)
+    end osc
+
+    // OSC 8: `params;URI`. An empty URI closes the open link; `id=` in the params names a link
+    // that may come back after an interruption and be one link with what came before.
+    private[vterm] osc_link(*self, s: []const u8)
+        var semi = 0
+
+        while semi < int(s.len) && s[usize(semi)] != 0x3B
+            semi += 1
+
+        if semi >= int(s.len) then return
+
+        val uri = s[usize(semi + 1)..]
+
+        if uri.len == 0
+            self.pen.link = 0
+            return
+
+        val id = link_param_id(s[..<usize(semi)])
+
+        self.uris.push(from_utf8_unchecked(uri))
+        self.link_ids.push(id)
+        self.pen.link = u32(self.uris.len())
+    end osc_link
+
+// The `id=` value among OSC 8's colon-separated params, or "".
+private link_param_id(params: []const u8) -> string
+    var i: usize = 0
+
+    while i < params.len
+        var j = i
+
+        while j < params.len && params[j] != 0x3A
+            j += 1
+
+        if j - i > 3 && params[i] == 0x69 && params[i + 1] == 0x64 && params[i + 2] == 0x3D
+            return from_utf8_unchecked(params[i + 3..<j])
+
+        i = j + 1
+
+    ""
+end link_param_id
+
+// The colour after a 38, 48 or 58 at parameter `k`, and how many parameters it took. With
+// sub-parameters (`38:2::r:g:b`, `38:2:r:g:b`, `38:5:n`) only those are read; without, the
+// semicolon form (`38;2;r;g;b`, `38;5;n`) takes the following parameters.
+private extended_color(p: Parser, k: usize, subs: usize) -> (Color, usize)
+    val n = p.param_count()
+
+    if subs > 0
+        val kind = p.param(k + 1, 0)
+
+        if kind == 5 && subs >= 2 then return (Indexed(byte_of(p.param(k + 2, 0))), 1 + subs)
+
+        if kind == 2
+            // With a colour-space id the three values are the last three; without, the first three.
+            val at = if subs >= 5 then k + 3 else k + 2
+
+            if subs >= 4
+                return (Rgb(byte_of(p.param(at, 0)), byte_of(p.param(at + 1, 0)),
+                            byte_of(p.param(at + 2, 0))), 1 + subs)
+
+        return (Default, 1 + subs)
+
+    val kind = p.param(k + 1, 0)
+
+    if kind == 5 && k + 2 < n then return (Indexed(byte_of(p.param(k + 2, 0))), 3)
+
+    if kind == 2 && k + 4 < n
+        return (Rgb(byte_of(p.param(k + 2, 0)), byte_of(p.param(k + 3, 0)), byte_of(p.param(k + 4, 0))), 5)
+
+    (Default, n - k)
+end extended_color
+
+private byte_of(v: u32) -> u8 = u8(if v > 255 then 255 else v)
+
+private max(a: int, b: int) -> int = if a > b then a else b
+
+private min(a: int, b: int) -> int = if a < b then a else b
+
+/** `n` in decimal appended to `out`. */
+push_decimal(out: Buf[u8], n: int)
+    if n >= 10 then push_decimal(out, n / 10)
+
+    out.push(u8(0x30 + n % 10))

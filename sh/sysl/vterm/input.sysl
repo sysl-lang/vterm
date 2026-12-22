@@ -1,0 +1,226 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+
+// What a key, a click or a paste sends to the program, by xterm's rules and the modes the program
+// set (xterm control sequences: "PC-Style Function Keys", "Mouse Tracking", "Bracketed Paste").
+
+/** A key that is not a character. */
+enum Key derives Eq
+    Up
+    Down
+    Right
+    Left
+    Home
+    End
+    Insert
+    Delete
+    PageUp
+    PageDown
+    Enter
+    Tab
+    Backspace
+    Escape
+    F(n: int)
+
+/** The modifier bits: xterm's parameter is 1 plus their sum. */
+const mod_shift: int = 1
+const mod_alt: int = 2
+const mod_ctrl: int = 4
+
+/** A mouse button, or none for a motion with nothing held. */
+enum Button
+    LeftButton
+    MiddleButton
+    RightButton
+    NoButton
+    WheelUp
+    WheelDown
+
+enum MouseKind
+    Press
+    Release
+    Motion
+
+impl Terminal
+    /** The bytes a character typed with `mods` sends: Ctrl makes a letter its C0 control, Alt
+     * prefixes ESC.
+     */
+    encode_char(self, cp: u32, mods: int) -> Buf[u8]
+        val out: Buf[u8] = buf()
+        var c = cp
+
+        if mods & mod_ctrl != 0
+            if c >= 0x61 && c <= 0x7A then c -= 0x60
+            else if c >= 0x40 && c <= 0x5F then c -= 0x40
+            else if c == 0x20 || c == 0x32 then c = 0
+            else if c == 0x3F then c = 0x7F
+
+        if mods & mod_alt != 0 then out.push(0x1B)
+
+        encode_utf8(c, out)
+        out
+    end encode_char
+
+    /** The bytes a special key with `mods` sends. */
+    encode_key(self, k: Key, mods: int) -> Buf[u8]
+        val out: Buf[u8] = buf()
+        val m = if mods == 0 then 0 else mods + 1
+
+        k match
+            Up -> self.cursor_key(out, 0x41, m)
+            Down -> self.cursor_key(out, 0x42, m)
+            Right -> self.cursor_key(out, 0x43, m)
+            Left -> self.cursor_key(out, 0x44, m)
+            Home -> self.cursor_key(out, 0x48, m)
+            End -> self.cursor_key(out, 0x46, m)
+            Insert -> tilde(out, 2, m)
+            Delete -> tilde(out, 3, m)
+            PageUp -> tilde(out, 5, m)
+            PageDown -> tilde(out, 6, m)
+            Enter ->
+                if mods & mod_alt != 0 then out.push(0x1B)
+
+                out.push(0x0D)
+
+                if self.modes.newline then out.push(0x0A)
+            Tab ->
+                if mods & mod_shift != 0
+                    out.extend("\x1b[Z".bytes)
+                else
+                    out.push(0x09)
+            Backspace ->
+                if mods & mod_alt != 0 then out.push(0x1B)
+
+                out.push(if mods & mod_ctrl != 0 then 0x08 else 0x7F)
+            Escape -> out.push(0x1B)
+            F(n) ->
+                if n >= 1 && n <= 4
+                    // F1-F4 are SS3 P-S, or CSI 1;m P-S with a modifier.
+                    if m == 0
+                        out.extend("\x1bO".bytes)
+                    else
+                        out.extend("\x1b[1;".bytes)
+                        push_decimal(out, m)
+
+                    out.push(u8(0x50 + n - 1))
+                else if n >= 5 && n <= 12
+                    val codes: [8]int = [15, 17, 18, 19, 20, 21, 23, 24]
+
+                    tilde(out, codes[usize(n - 5)], m)
+
+        out
+    end encode_key
+
+    // Arrows, Home and End: SS3 under DECCKM, CSI otherwise, and CSI 1;m with a modifier.
+    private[vterm] cursor_key(self, out: Buf[u8], f: u8, m: int)
+        if m != 0
+            out.extend("\x1b[1;".bytes)
+            push_decimal(out, m)
+        else if self.modes.cursor_keys_app
+            out.extend("\x1bO".bytes)
+        else
+            out.extend("\x1b[".bytes)
+
+        out.push(f)
+
+    /** A paste as the program should receive it: bracketed when it asked (2004), with any ESC in the
+     * text removed so the paste cannot end its own bracket.
+     */
+    encode_paste(self, text: string) -> Buf[u8]
+        val out: Buf[u8] = buf()
+
+        if self.modes.bracketed_paste then out.extend("\x1b[200~".bytes)
+
+        for b in text.bytes
+            if !self.modes.bracketed_paste || b != 0x1B then out.push(b)
+
+        if self.modes.bracketed_paste then out.extend("\x1b[201~".bytes)
+
+        out
+    end encode_paste
+
+    /** Focus in or out, when the program asked for focus events (1004); nothing otherwise. */
+    encode_focus(self, focused: bool) -> Buf[u8]
+        val out: Buf[u8] = buf()
+
+        if self.modes.focus_events then out.extend((if focused then "\x1b[I" else "\x1b[O").bytes)
+
+        out
+
+    /** A mouse event at cell (`x`, `y`), 0-based, as the program's tracking mode and encoding say --
+     * or nothing where the mode does not report it.
+     */
+    encode_mouse(self, kind: MouseKind, b: Button, x: int, y: int, mods: int) -> Buf[u8]
+        val out: Buf[u8] = buf()
+        val t = self.modes.mouse
+
+        if t == NoTracking then return out
+        if t == X10 && kind != Press then return out
+        if kind == Motion && t == Normal then return out
+        if kind == Motion && t == ButtonEvent && b == NoButton then return out
+
+        var code = b match
+            LeftButton -> 0
+            MiddleButton -> 1
+            RightButton -> 2
+            NoButton -> 3
+            WheelUp -> 64
+            WheelDown -> 65
+
+        if t != X10
+            if mods & mod_shift != 0 then code += 4
+            if mods & mod_alt != 0 then code += 8
+            if mods & mod_ctrl != 0 then code += 16
+
+        if kind == Motion then code += 32
+
+        val sgr = self.modes.mouse_encoding == SgrEncoding
+
+        // Only SGR says which button was released; the others report a release as button 3.
+        if kind == Release && !sgr then code = (code & ~3) | 3
+
+        if sgr
+            out.extend("\x1b[<".bytes)
+            push_decimal(out, code)
+            out.push(0x3B)
+            push_decimal(out, x + 1)
+            out.push(0x3B)
+            push_decimal(out, y + 1)
+            out.push(if kind == Release then 0x6D else 0x4D)
+        else if self.modes.mouse_encoding == UrxvtEncoding
+            out.extend("\x1b[".bytes)
+            push_decimal(out, code + 32)
+            out.push(0x3B)
+            push_decimal(out, x + 1)
+            out.push(0x3B)
+            push_decimal(out, y + 1)
+            out.push(0x4D)
+        else
+            // X10's single bytes stop at 223 (255 - 32); past it the default encoding sends nothing.
+            val utf = self.modes.mouse_encoding == Utf8Encoding
+
+            if !utf && (x + 33 > 255 || y + 33 > 255) then return out
+
+            out.extend("\x1b[M".bytes)
+            out.push(u8(code + 32))
+
+            if utf
+                encode_utf8(u32(x + 33), out)
+                encode_utf8(u32(y + 33), out)
+            else
+                out.push(u8(x + 33))
+                out.push(u8(y + 33))
+
+        out
+    end encode_mouse
+
+private tilde(out: Buf[u8], n: int, m: int)
+    out.extend("\x1b[".bytes)
+    push_decimal(out, n)
+
+    if m != 0
+        out.push(0x3B)
+        push_decimal(out, m)
+
+    out.push(0x7E)

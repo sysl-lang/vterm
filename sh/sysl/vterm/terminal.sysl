@@ -1,0 +1,597 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// The terminal: a parser and a screen, fed bytes. Everything here is pure -- the bytes come from the
+// caller, and what the program asked to be sent back waits in `take_replies` for the caller to
+// write to the PTY.
+
+struct Terminal
+    rows: int
+    cols: int
+    /** The screen being drawn on, and the other one (the primary while the alternate is up). */
+    grid: Buf[Row]
+    other: Buf[Row]
+    on_alt: bool
+    scrollback: Scrollback
+    x: int
+    y: int
+    /** xterm's "wrap next": the last column was written, and the next character wraps first. */
+    pending: bool
+    pen: Pen
+    saved: Saved
+    saved_other: Saved
+    top: int
+    bottom: int
+    tabs: Buf[bool]
+    modes: Modes
+    parser: Parser
+    decoder: Utf8
+    decoded: Buf[u32]
+    replies: Buf[u8]
+    /** OSC 8 links: the URI of link `n` is `uris[n - 1]`, its `id=` (or "") `link_ids[n - 1]`. */
+    uris: Buf[string]
+    link_ids: Buf[string]
+    /** The combining marks written on cells; a cell's `extra` is 1 + an index here. */
+    marks: Buf[Buf[u32]]
+    title: string
+    /** G0 and G1's character sets (`B` ASCII, `0` DEC special graphics) and which is in GL. */
+    g0: u8
+    g1: u8
+    gl: int
+    /** How many lines the view is scrolled back into the scrollback; 0 shows the screen. */
+    view_offset: int
+    /** DECSCUSR's cursor style, 0-6. */
+    cursor_style: int
+    bells: int
+end Terminal
+
+/** A terminal of `rows` by `cols` with `scrollback_rows` of scrollback (0 keeps none). */
+terminal(rows: int, cols: int, scrollback_rows: int = 10000) -> Terminal
+    val r = if rows < 1 then 1 else rows
+    val c = if cols < 1 then 1 else cols
+    var t = Terminal(r, c, screen_rows(r, c), screen_rows(r, c), false,
+                     Scrollback(buf(), 0, usize(scrollback_rows)), 0, 0, false, plain_pen(),
+                     fresh_saved(), fresh_saved(), 0, r - 1, buf(), default_modes(), parser(), utf8(),
+                     buf(), buf(), buf(), buf(), buf(), "", 0x42, 0x42, 0, 0, 0, 0)
+
+    t.reset_tabs()
+    t
+end terminal
+
+private[vterm] screen_rows(rows: int, cols: int) -> Buf[Row]
+    val g: Buf[Row] = buf()
+
+    for _ in 0..<rows
+        g.push(blank_row(cols, plain_pen()))
+
+    g
+end screen_rows
+
+// The DEC special graphics set, for 0x5F-0x7E while it is designated and in GL (VT100 manual,
+// table 3-9): the line drawing ncurses reaches through `acsc`.
+val dec_graphics: [32]u32 = [
+    0x00A0, 0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424, 0x240B, 0x2518,
+    0x2510, 0x250C, 0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534,
+    0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7
+]
+
+impl Terminal
+    // -- reading the screen ------------------------------------------------------------------------
+
+    /** The cell at row `y`, column `x` of the screen. */
+    cell(self, y: int, x: int) -> Cell = self.grid[usize(y)].cells[usize(x)]
+
+    /** Row `y` of the screen. */
+    row(self, y: int) -> Row = self.grid[usize(y)]
+
+    /** The whole grapheme a cell shows: its character and any combining marks, or "" for a blank
+     * or a wide character's spacer.
+     */
+    cell_text(self, c: Cell) -> string
+        if c.cp == 0 then return ""
+
+        val out: Buf[u8] = buf()
+
+        encode_utf8(c.cp, out)
+
+        if c.extra > 0
+            for m in self.marks[usize(c.extra - 1)]
+                encode_utf8(m, out)
+
+        from_utf8_unchecked(out.view())
+    end cell_text
+
+    /** A row's text with trailing blanks dropped; a blank never written reads as a space. */
+    row_text(self, r: Row) -> string
+        val out: Buf[u8] = buf()
+        var end_at = 0
+
+        for c in r.cells
+            if c.cp != 0
+                encode_utf8(c.cp, out)
+
+                if c.extra > 0
+                    for m in self.marks[usize(c.extra - 1)]
+                        encode_utf8(m, out)
+
+                end_at = int(out.len())
+            else if c.width == 1
+                out.push(0x20)
+
+        out.truncate(usize(end_at))
+        from_utf8_unchecked(out.view())
+    end row_text
+
+    /** Screen row `y`'s text, trailing blanks dropped. */
+    text(self, y: int) -> string = self.row_text(self.row(y))
+
+    /** The number of rows the scrollback holds. */
+    scrollback_len(self) -> int = self.scrollback.len()
+
+    /** Line `a` of everything kept, counting from the oldest scrollback row: the scrollback, then
+     * the screen.
+     */
+    line(self, a: int) -> Row
+        val n = self.scrollback.len()
+
+        if a < n then self.scrollback.at(a) else self.grid[usize(a - n)]
+
+    /** The number of lines `line` reaches. */
+    line_count(self) -> int = self.scrollback.len() + self.rows
+
+    /** The line the view's row `i` shows, given how far it is scrolled back. */
+    view_line(self, i: int) -> int = self.scrollback.len() - self.view_offset + i
+
+    /** The row the view shows at its line `i`. */
+    visible_row(self, i: int) -> Row = self.line(self.view_line(i))
+
+    /** Scrolls the view `n` lines back (negative: forward), within what the scrollback holds. */
+    scroll_view(*self, n: int)
+        var v = self.view_offset + n
+
+        if v < 0 then v = 0
+        if v > self.scrollback.len() then v = self.scrollback.len()
+
+        self.view_offset = v
+
+    /** Whatever the program asked to be sent back (device attributes, cursor reports), taken. */
+    take_replies(*self) -> Buf[u8]
+        val r = self.replies
+
+        self.replies = buf()
+        r
+
+    // -- feeding -----------------------------------------------------------------------------------
+
+    /** Feeds bytes the program wrote, in any pieces. */
+    feed(*self, bytes: []const u8)
+        for b in bytes
+            self.decoded.clear()
+            self.decoder.push(b, self.decoded)
+
+            for cp in self.decoded
+                self.act(self.parser.advance(cp))
+    end feed
+
+    /** Feeds a string, as `feed` does its bytes. */
+    feed_str(*self, s: string) = self.feed(s.bytes)
+
+    private[vterm] act(*self, a: Action)
+        a match
+            Print(c) -> self.print(c)
+            Execute(c) -> self.execute(c)
+            Csi(f) -> self.csi(f)
+            Esc(f) -> self.esc(f)
+            Osc -> self.osc()
+            Dcs(_) -> ()
+            NoAction -> ()
+
+    // -- writing characters ------------------------------------------------------------------------
+
+    private[vterm] print(*self, cp: u32)
+        val set = if self.gl == 0 then self.g0 else self.g1
+        val c = if set == 0x30 && cp >= 0x5F && cp <= 0x7E then dec_graphics[usize(cp - 0x5F)] else cp
+        val w = char_width(c)
+
+        if w == 0
+            self.combine(c)
+            return
+
+        if w > self.cols then return
+
+        if self.pending && self.modes.autowrap then self.wrap_line()
+
+        if w == 2 && self.x == self.cols - 1
+            if !self.modes.autowrap then return
+
+            self.erase_cells(self.y, self.x, self.cols)
+            self.wrap_line()
+
+        if self.modes.insert then self.shift_right(self.y, self.x, w)
+
+        self.clear_wide(self.y, self.x)
+
+        if w == 2 then self.clear_wide(self.y, self.x + 1)
+
+        val r = self.row(self.y)
+
+        r.cells[usize(self.x)] = Cell(c, 0, u8(w), self.pen)
+
+        if w == 2 then r.cells[usize(self.x + 1)] = Cell(0, 0, 0, self.pen)
+
+        if self.x + w >= self.cols
+            self.x = self.cols - 1
+            self.pending = self.modes.autowrap
+        else
+            self.x += w
+            self.pending = false
+    end print
+
+    // A wrap: the row is marked as continuing, and the cursor goes to the start of the next.
+    private[vterm] wrap_line(*self)
+        self.grid[usize(self.y)].wrapped = true
+        self.index()
+        self.x = 0
+        self.pending = false
+
+    // A combining mark joins the character before the cursor -- the one just written.
+    private[vterm] combine(*self, m: u32)
+        var x = if self.pending then self.x else self.x - 1
+
+        if x < 0 then return
+
+        val r = self.row(self.y)
+
+        if r.cells[usize(x)].width == 0 && x > 0 then x -= 1
+
+        var c = r.cells[usize(x)]
+
+        if c.cp == 0 then return
+
+        if c.extra == 0
+            val ms: Buf[u32] = buf()
+
+            ms.push(m)
+            self.marks.push(ms)
+            c.extra = u32(self.marks.len())
+            r.cells[usize(x)] = c
+        else
+            self.marks[usize(c.extra - 1)].push(m)
+    end combine
+
+    // Writing over either half of a wide character blanks the other half.
+    private[vterm] clear_wide(*self, y: int, x: int)
+        if x < 0 || x >= self.cols then return
+
+        val r = self.row(y)
+        val c = r.cells[usize(x)]
+
+        if c.width == 0 && x > 0
+            r.cells[usize(x - 1)] = blank_cell(r.cells[usize(x - 1)].pen)
+            r.cells[usize(x)] = blank_cell(c.pen)
+        else if c.width == 2 && x + 1 < self.cols
+            r.cells[usize(x + 1)] = blank_cell(c.pen)
+    end clear_wide
+
+    // -- the grid operations -----------------------------------------------------------------------
+
+    /** Cells `from` up to (not including) `to` of row `y` blanked with the pen's background. */
+    erase_cells(*self, y: int, from: int, to: int)
+        val a = if from < 0 then 0 else from
+        val b = if to > self.cols then self.cols else to
+
+        if a >= b then return
+
+        self.clear_wide(y, a)
+        self.clear_wide(y, b - 1)
+
+        val r = self.row(y)
+
+        for x in a..<b
+            r.cells[usize(x)] = blank_cell(self.pen)
+    end erase_cells
+
+    private[vterm] erase_rows(*self, from: int, to: int)
+        for y in from..<to
+            self.erase_cells(y, 0, self.cols)
+            self.grid[usize(y)].wrapped = false
+
+    // `n` cells inserted at `x`, the rest of the row moving right and falling off the end.
+    private[vterm] shift_right(*self, y: int, x: int, n: int)
+        self.clear_wide(y, x)
+
+        val r = self.row(y)
+        var i = self.cols - 1
+
+        while i >= x + n
+            r.cells[usize(i)] = r.cells[usize(i - n)]
+            i -= 1
+
+        val stop = if x + n > self.cols then self.cols else x + n
+
+        for k in x..<stop
+            r.cells[usize(k)] = blank_cell(self.pen)
+
+        // A wide character cut in half at the right margin goes.
+        if r.cells[usize(self.cols - 1)].width == 2 then r.cells[usize(self.cols - 1)] = blank_cell(self.pen)
+    end shift_right
+
+    // `n` cells deleted at `x`, the rest moving left and blanks coming in at the right.
+    private[vterm] shift_left(*self, y: int, x: int, n: int)
+        self.clear_wide(y, x)
+        self.clear_wide(y, x + n - 1)
+
+        val r = self.row(y)
+
+        for i in x..<self.cols
+            r.cells[usize(i)] = if i + n < self.cols then r.cells[usize(i + n)] else blank_cell(self.pen)
+    end shift_left
+
+    /** The region's rows moved up `n`, blank rows entering at its bottom. A row leaving the top of
+     * the whole primary screen goes to the scrollback.
+     */
+    scroll_up(*self, n: int)
+        val whole = self.top == 0 && self.bottom == self.rows - 1 && !self.on_alt
+        val k = if n > self.bottom - self.top + 1 then self.bottom - self.top + 1 else n
+
+        for _ in 0..<k
+            val gone = self.grid.remove(usize(self.top))
+
+            if whole
+                self.scrollback.push(gone)
+
+                if self.view_offset > 0 then self.scroll_view(1)
+
+            self.grid.insert(usize(self.bottom), blank_row(self.cols, self.pen))
+    end scroll_up
+
+    /** The region's rows moved down `n`, blank rows entering at its top. */
+    scroll_down(*self, n: int)
+        val k = if n > self.bottom - self.top + 1 then self.bottom - self.top + 1 else n
+
+        for _ in 0..<k
+            self.grid.remove(usize(self.bottom))
+            self.grid.insert(usize(self.top), blank_row(self.cols, self.pen))
+
+    /** IND: down a line, scrolling at the region's bottom. */
+    index(*self)
+        if self.y == self.bottom
+            self.scroll_up(1)
+        else if self.y < self.rows - 1
+            self.y += 1
+
+    /** RI: up a line, scrolling at the region's top. */
+    reverse_index(*self)
+        self.pending = false
+
+        if self.y == self.top
+            self.scroll_down(1)
+        else if self.y > 0
+            self.y -= 1
+
+    /** The cursor placed, clamped to the screen (to the region under origin mode). */
+    move_to(*self, x: int, y: int)
+        val lo = if self.modes.origin then self.top else 0
+        val hi = if self.modes.origin then self.bottom else self.rows - 1
+
+        self.y = if y < lo then lo else if y > hi then hi else y
+        self.x = if x < 0 then 0 else if x >= self.cols then self.cols - 1 else x
+        self.pending = false
+
+    reset_tabs(*self)
+        self.tabs.clear()
+
+        for i in 0..<self.cols
+            self.tabs.push(i > 0 && i % 8 == 0)
+
+    // -- the two screens and the saved cursor ------------------------------------------------------
+
+    save_cursor(*self)
+        self.saved = Saved(self.x, self.y, self.pen, self.modes.origin, self.pending, self.g0, self.g1,
+                           self.gl)
+
+    restore_cursor(*self)
+        val s = self.saved
+
+        self.pen = s.pen
+        self.modes.origin = s.origin
+        self.g0 = s.g0
+        self.g1 = s.g1
+        self.gl = s.gl
+        self.x = if s.x >= self.cols then self.cols - 1 else s.x
+        self.y = if s.y >= self.rows then self.rows - 1 else s.y
+        self.pending = s.pending
+
+    /** The alternate screen up (`true`) or the primary back; `clear` blanks the alternate first. */
+    use_alt(*self, alt: bool, clear: bool)
+        if alt == self.on_alt
+            if alt && clear then self.erase_rows(0, self.rows)
+            return
+
+        val g = self.grid
+        val s = self.saved
+
+        self.grid = self.other
+        self.other = g
+        self.saved = self.saved_other
+        self.saved_other = s
+        self.on_alt = alt
+        self.view_offset = 0
+
+        if alt && clear then self.erase_rows(0, self.rows)
+
+    // -- resize ------------------------------------------------------------------------------------
+
+    /** The terminal made `rows` by `cols`. The primary screen reflows -- wrapped lines re-split at
+     * the new width, the scrollback with them, the cursor kept on its character -- and the
+     * alternate screen is cut or padded. The scroll region and the tab stops reset.
+     */
+    resize(*self, rows: int, cols: int)
+        if rows < 1 || cols < 1 then return
+        if rows == self.rows && cols == self.cols then return
+
+        if self.on_alt
+            self.grid = fit_rows(self.grid, rows, cols)
+            self.other = self.reflow(self.other, -1, -1, rows, cols)
+        else
+            self.grid = self.reflow(self.grid, self.x, self.y, rows, cols)
+            self.other = fit_rows(self.other, rows, cols)
+
+        self.rows = rows
+        self.cols = cols
+        self.top = 0
+        self.bottom = rows - 1
+        self.view_offset = 0
+        self.pending = false
+        self.reset_tabs()
+
+        if self.x >= cols then self.x = cols - 1
+        if self.y >= rows then self.y = rows - 1
+    end resize
+
+    // The primary screen and the scrollback re-split at `cols`, answering the new screen and leaving
+    // the new scrollback in place and the cursor (when `cy` is not -1) on the same character.
+    private[vterm] reflow(*self, screen: Buf[Row], cx: int, cy: int, rows: int, cols: int) -> Buf[Row]
+        val n = self.scrollback.len()
+        var last = n - 1
+
+        for y in 0..<self.rows
+            if !row_blank(screen[usize(y)]) then last = n + y
+
+        if cy >= 0 && n + cy > last then last = n + cy
+
+        // The logical lines, trailing blanks trimmed, and where the cursor falls in them.
+        val lines: Buf[Buf[Cell]] = buf()
+        var cur: Buf[Cell] = buf()
+        var cline = -1
+        var coff = 0
+
+        for a in 0..last
+            val r = if a < n then self.scrollback.at(a) else screen[usize(a - n)]
+
+            if cy >= 0 && a == n + cy
+                cline = int(lines.len())
+                coff = int(cur.len()) + cx
+
+            for c in r.cells
+                cur.push(c)
+
+            if !r.wrapped || a == last
+                var keep = int(cur.len())
+
+                while keep > 0 && cell_blank(cur[usize(keep - 1)])
+                    keep -= 1
+
+                cur.truncate(usize(keep))
+                lines.push(cur)
+                cur = buf()
+
+        // Re-split at the new width; a wide character never splits across rows.
+        val out: Buf[Row] = buf()
+        var ny = 0
+        var nx = 0
+
+        for li in 0..<int(lines.len())
+            val line = lines[usize(li)]
+            var cells: Buf[Cell] = buf()
+            var placed = false
+
+            for k in 0..<int(line.len())
+                val c = line[usize(k)]
+
+                if c.width == 0 then continue
+
+                val w = int(c.width)
+
+                if int(cells.len()) + w > cols
+                    pad(cells, cols)
+                    out.push(Row(cells, true))
+                    cells = buf()
+
+                if li == cline && k >= coff && !placed
+                    ny = int(out.len())
+                    nx = int(cells.len())
+                    placed = true
+
+                cells.push(c)
+
+                if w == 2 then cells.push(Cell(0, 0, 0, c.pen))
+
+            if li == cline && !placed
+                var at = int(cells.len()) + (coff - int(line.len()))
+
+                if at < 0 then at = 0
+
+                while at >= cols
+                    pad(cells, cols)
+                    out.push(Row(cells, true))
+                    cells = buf()
+                    at -= cols
+
+                ny = int(out.len())
+                nx = at
+
+            pad(cells, cols)
+            out.push(Row(cells, false))
+        end for
+
+        // The last `rows` lines are the screen; the ones above go back to the scrollback.
+        val total = int(out.len())
+        val first = if total > rows then total - rows else 0
+
+        self.scrollback.clear()
+
+        for a in 0..<first
+            self.scrollback.push(out[usize(a)])
+
+        val g: Buf[Row] = buf()
+
+        for a in first..<total
+            g.push(out[usize(a)])
+
+        while int(g.len()) < rows
+            g.push(blank_row(cols, plain_pen()))
+
+        if cy >= 0
+            self.y = ny - first
+            self.x = nx
+
+        g
+    end reflow
+
+private cell_blank(c: Cell) -> bool = c.cp == 0 && c.width == 1 && c.pen.bg == Default && c.pen.link == 0
+
+private row_blank(r: Row) -> bool
+    for c in r.cells
+        if !cell_blank(c) then return false
+
+    !r.wrapped
+end row_blank
+
+private pad(cells: Buf[Cell], cols: int)
+    while int(cells.len()) < cols
+        cells.push(blank_cell(plain_pen()))
+
+// A screen cut or padded to `rows` by `cols`, nothing re-split: the alternate screen's resize.
+private fit_rows(g: Buf[Row], rows: int, cols: int) -> Buf[Row]
+    val out: Buf[Row] = buf()
+
+    for y in 0..<rows
+        if y < int(g.len())
+            val r = g[usize(y)]
+            val cells: Buf[Cell] = buf()
+
+            for x in 0..<cols
+                cells.push(if x < int(r.cells.len()) then r.cells[usize(x)] else blank_cell(plain_pen()))
+
+            // A wide character cut in half at the new edge goes.
+            if cells[usize(cols - 1)].width == 2 then cells[usize(cols - 1)] = blank_cell(plain_pen())
+
+            out.push(Row(cells, false))
+        else
+            out.push(blank_row(cols, plain_pen()))
+
+    out
+end fit_rows

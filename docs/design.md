@@ -1,0 +1,200 @@
+# vterm design
+
+vterm is the core of a terminal emulator: everything between the bytes a program writes to a
+pseudo-terminal and the grid of cells a view draws, and everything between a key, a click or a paste
+and the bytes sent back. It has no UI dependency. It is the first of three stages:
+
+1. **this package** -- the parser, the screen, link detection, input encoding, and a thin PTY host;
+2. a syslui view that draws a `Terminal` and turns its events into calls on it (forgeide docks it,
+   binding it through avin-lang/ui);
+3. a standalone terminal program on that view.
+
+## The oracle
+
+The specifications decide every behaviour, never another emulator's source: ECMA-48 (5th edition)
+for the control functions, the xterm *Control Sequences* document (ctlseqs) for the private modes,
+OSC, mouse and key encodings, the DEC VT100/VT220 manuals for the VT behaviours, and the vttest
+screens' stated expectations. The parser's state machine is the one in Paul Williams' published
+description of the DEC ANSI parser (vt100.net/emu/dec_ansi_parser), which is a description of the
+hardware's behaviour, not code. Tests assert the spec's stated effect, with fixtures that can tell
+the settings apart (a colour test uses a different colour for every channel, a cursor test starts
+away from the origin).
+
+## Shape: sans-I/O
+
+The parser and the screen are pure: they are fed bytes and answer state. Nothing in them reads a
+clock, a file or a descriptor. So everything but the PTY is tested by feeding bytes and reading the
+grid, and the view can drive the core from any event loop.
+
+```
+bytes from the PTY ──► Utf8 decoder ──► Parser ──► Action ──► Screen (grid, cursor, modes, links)
+                                                                │
+keys, mouse, paste ──► input encoders ──► bytes to the PTY ◄────┘ (replies: DA, DSR, CPR)
+```
+
+`Terminal` ties them together: `feed(bytes)` advances everything and collects any reply the
+program asked for (device attributes, cursor position report) into `take_replies()`, which the host
+writes back to the PTY.
+
+## Module layout
+
+All of it is module `sh.sysl.vterm`, one file per concern:
+
+| file | what |
+|---|---|
+| `cell.sysl` | `Color`, the attribute flags, `Pen`, `Cell` |
+| `utf8.sysl` | a streaming UTF-8 decoder (bytes in any split, U+FFFD for every maximal bad subsequence) |
+| `width.sysl` | the display width of a code point: 0 (combining, zero-width), 1, or 2 (East Asian Wide/Fullwidth, emoji presentation), from range tables covering the major blocks (not yet generated from the full UCD files) |
+| `parser.sysl` | the state machine; one code point in, at most one `Action` out |
+| `screen.sysl` | `Row`, the scrollback ring, the saved cursor, the modes |
+| `terminal.sysl` | `Terminal`: feeding, printing, the grid operations, the two screens, resize and reflow |
+| `dispatch.sysl` | the control functions applied to the screen (C0, ESC, CSI, OSC, SGR, modes, replies) |
+| `links.sysl` | OSC 8 link table and plain-URL detection across wrapped rows |
+| `input.sysl` | key, mouse and paste encoding by the current modes |
+| `pty.sysl` | the hosted layer: a shell on a pseudo-terminal (see *The hosted PTY*) |
+
+## The parser
+
+Williams' states: `ground`, `escape`, `escape_intermediate`, `csi_entry`, `csi_param`,
+`csi_intermediate`, `csi_ignore`, `dcs_entry`, `dcs_param`, `dcs_intermediate`, `dcs_passthrough`,
+`dcs_ignore`, `osc_string`, `sos_pm_apc_string`. The parser is fed **code points**, not bytes, after
+the UTF-8 decoder: C0 controls are their bytes, C1 controls arrive as 0x80–0x9F only when written as
+code points U+0080–U+009F (xterm in UTF-8 mode does not act on raw 8-bit C1 bytes, which are
+malformed UTF-8 and become U+FFFD; the decoded C1 code points are acted on, as ECMA-48 says).
+
+The "anywhere" transitions: CAN (0x18) and SUB (0x1A) execute and go to ground; ESC (0x1B) clears
+and goes to escape (inside an OSC or DCS string, ESC begins the ST `ESC \`, and the string is
+dispatched when the backslash arrives). BEL (0x07) also ends an OSC string, as xterm accepts.
+
+`advance(cp) -> Action` answers one of:
+
+- `None` -- the code point changed only the parser's state;
+- `Print(cp)` -- a graphic character for the screen;
+- `Execute(c0)` -- a C0/C1 control (BS, HT, LF, VT, FF, CR, BEL, SO, SI, IND, NEL, HTS, RI);
+- `Csi(final)` / `Esc(final)` -- a sequence; its parameters, sub-parameters (`:`), private marker
+  (`?`, `>`, `<`, `=`) and intermediates are read from the parser by the dispatcher;
+- `Osc` -- an OSC string complete; its text is read from the parser;
+- `Dcs` -- a DCS string complete (unhandled for now beyond being consumed safely).
+
+**Limits, all hostile-input proof**: at most 32 parameters (more are dropped, the sequence still
+dispatches, as Williams' `param` action ignores past the limit), a parameter saturates at 65535,
+at most 2 intermediates (more make the sequence ignored), an OSC string at most 4096 bytes (the
+rest are dropped, the dispatch still happens).
+
+## Cells and attributes
+
+```
+enum Color: Default | Indexed(u8) | Rgb(u8, u8, u8)
+Pen { fg: Color, bg: Color, ul: Color, flags: u16, link: u32 }
+Cell { cp: u32, extra: u32, width: u8, pen: Pen }
+```
+
+`flags` is one bit each for bold, dim, italic, underline, double underline, curly underline, blink,
+inverse, hidden, strike, overline. `link` is 0 or an index into the OSC 8 link table.
+
+**Wide characters** occupy two cells: the first holds the code point with `width 2`, the second is a
+*spacer* with `width 0` and `cp 0`. Writing over either half of a wide character blanks both halves.
+A wide character at the last column, when it does not fit, wraps first (with autowrap on) or is not
+drawn at all (autowrap off), as xterm does.
+
+**Combining characters** (width 0) attach to the previous cell drawn. A cell keeps its base code
+point in `cp` and the index of its combining sequence in `extra` (0 = none); the screen holds the
+sequences in a side table of strings so a plain cell stays fixed-size. `cell_text(row, col)` answers
+the whole grapheme as a string.
+
+## The screen
+
+`Screen` owns two grids, *primary* and *alternate*, each a `Buf[Row]` where `Row { cells:
+Buf[Cell], wrapped: bool }`. `wrapped` is true when the row's last column was written and the next
+character carried onto the following row: it is what joins rows into logical lines for reflow, URL
+detection and copy.
+
+**Scrollback** is a `Buf[Row]` used as a ring with a capacity in rows (default 10 000; 0 disables
+it). A row scrolled off the top of the primary screen when the scroll region is the whole screen
+goes to scrollback; the alternate screen never adds to scrollback, and neither does a scroll inside
+a narrower region. `view_offset` is how far the view is scrolled back; the core answers
+`visible_row(i)` for the view's i-th line so the view never handles the ring itself.
+
+**Modes** kept: insert (IRM), origin (DECOM), autowrap (DECAWM), cursor keys application (DECCKM),
+keypad application (DECKPAM/DECKPNM), cursor visible (DECTCEM), reverse video (DECSCNM), bracketed
+paste (2004), focus reporting (1004), mouse tracking (9, 1000, 1002, 1003), mouse encoding (default,
+1005 UTF-8, 1006 SGR, 1015 urxvt), alternate screen (47, 1047, 1048, 1049), linefeed/newline (LNM).
+
+**The pending wrap** is xterm's: writing the last column leaves the cursor there with a "wrap next"
+flag; the next printable character wraps first. Any cursor movement clears the flag.
+
+## Resize and reflow
+
+`resize(rows, cols)`. The policy:
+
+- **The primary screen reflows** on a width change: rows joined by `wrapped` are re-split at the new
+  width, so a long line typed at 80 columns reads as one line at 120. Reflow runs over scrollback and
+  screen together, keeps the cursor on the same character, and trims trailing blanks of each
+  logical line before re-splitting. A wide character never splits across rows (it moves down whole).
+- **The alternate screen does not reflow**: full-screen programs redraw on `SIGWINCH`, so its rows
+  are truncated or padded.
+- **A height change** on the primary screen pushes rows from the top into scrollback when shrinking
+  below the cursor, and pulls rows back from scrollback when growing, as xterm does; the scroll region
+  resets to the full screen.
+- Tab stops are reset to every 8 columns on a width change.
+
+The host sends the new size to the PTY (`TIOCSWINSZ`, which raises `SIGWINCH` in the foreground job).
+
+## Links
+
+Two sources, one API.
+
+- **OSC 8** (`ESC ] 8 ; params ; URI ST`): from the open to the close (an empty URI), every cell
+  printed gets the link's index in its pen. `id=` in params groups cells of one link across rows and
+  across interruptions, as the spec (egmontkoblinger's *Hyperlinks in terminal emulators*) says.
+- **Plain URLs**: `http://` and `https://` followed by URL characters (RFC 3986's unreserved,
+  reserved and `%`), detected over **logical lines** -- so a URL wrapped across rows by the terminal
+  is one link. Trailing `.`, `,`, `;`, `:`, `!`, `?`, `'` and `"` are dropped, and a trailing `)`
+  or `]` is dropped unless its opener is inside the URL (Wikipedia-style `(...)`).
+
+```
+struct LinkSpan { row: int, start: int, end: int, uri: string, id: u32 }
+Terminal.links_on_row(view_row) -> Buf[LinkSpan]   // every span touching that view line
+Terminal.link_at(view_row, col) -> Option[LinkSpan]
+```
+
+`row` is a view line, `start` and `end` columns (end exclusive). A wrapped URL answers one span per
+row it covers, all with the same `id` (so a hover underlines every piece). OSC 8 links win over
+detected ones where they overlap. Detection is computed on demand for the rows asked, never on every
+byte, so streaming output pays nothing.
+
+## Input encoding
+
+- **Keys**: `encode_key(key, mods) -> Buf[u8]` by xterm's rules -- printable with Alt prefixes ESC;
+  Ctrl+letter gives C0; cursor keys are `CSI A` or `SS3 A` by DECCKM; modifiers give `CSI 1;m A`
+  with m = 1 + (shift 1 | alt 2 | ctrl 4); Home/End/Insert/Delete/PgUp/PgDn are `CSI n ~`; F1–F4
+  `SS3 P..S`, F5–F12 `CSI 15~ … 24~`; Backspace is DEL (0x7F).
+- **Mouse**: `encode_mouse(event)` honours the tracking mode (press only, button-event, any-event)
+  and the encoding (X10 default with its 223 limit, SGR `CSI < b;x;y M/m`).
+- **Paste**: `encode_paste(text)` wraps in `CSI 200~ … CSI 201~` when bracketed paste is on, and
+  strips any ESC from the text so a paste cannot end the bracket early.
+- **Focus**: `CSI I` / `CSI O` when 1004 is on.
+
+## The hosted PTY
+
+`pty.sysl` is the only file touching the OS, and it needs from the standard library:
+
+| need | POSIX | library |
+|---|---|---|
+| open a controller/secondary pair | `posix_openpt` + `grantpt` + `unlockpt` + `ptsname` (or `openpty`) | **missing** |
+| set the window size | `ioctl(TIOCSWINSZ)` | **missing** (`sysl.posix.tty.window_size` only reads) |
+| start a shell as a session leader whose controlling terminal is the secondary, with fds 0/1/2 on it, in a directory, with an environment | `fork`, `setsid`, `ioctl(TIOCSCTTY)`, `dup2`, `chdir`, `execve` (or `posix_spawn` with `POSIX_SPAWN_SETSID`) | **missing** (`spawn` sets fds, dir, env and a process group, not a session or controlling terminal) |
+| read and write the controller without blocking the UI | `read`/`write`/`poll` on a descriptor | to check |
+| reap the shell | `waitpid` | present (`Spawned.wait`/`try_wait`) |
+
+The API it will offer once those exist:
+
+```
+struct Pty { controller: File, child: Spawned }
+spawn_shell(shell: string, args, dir: string, env: []Var, size: WindowSize) -> Result[&Pty, IoError]
+Pty.resize(rows, cols)
+Pty.read(buf) / Pty.write(bytes)
+```
+
+Until the library has the three missing pieces, `pty.sysl` is not written: the gap is reported
+(Rule 9), and no C is added to this package.
