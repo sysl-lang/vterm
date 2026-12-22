@@ -6,13 +6,13 @@ import sysl.fs.{IoError, NotFound, NotOpen}
 import sysl.process.{Status, Var, pipe, run}
 import sysl.posix.tty.WindowSize
 import sysl.text.{Search, Text}
-import sysl.time.{Duration, millis, monotonic, seconds}
+import sysl.time.{millis, monotonic, seconds, sleep}
 
 // Real programs on real pseudo-terminals, asserted by what the grid shows and how they ended. Each is
 // `sh -c` with a script of its own, which reads nobody's shell configuration. Every wait has a limit,
 // and each test has one over that, so a host that hangs fails rather than hanging the run.
 
-private const patience: Duration = seconds(15)
+private val patience = seconds(15)
 
 private hosted(script: string, rows: int = 24, cols: int = 80) -> &Pty =
     spawn_shell("sh", ["-c", script], size = WindowSize(rows, cols)).unwrap()
@@ -204,7 +204,7 @@ pty_large_output()
     val p = hosted("awk 'BEGIN { for (i = 1; i <= 60000; i++) print i }'")
 
     // Left alone at first, so that the program fills the buffer and has to wait for a reader.
-    sysl.time.sleep(millis(200))
+    sleep(millis(200))
     assert_eq(p.status(), Ok(None))
 
     assert_eq(p.wait(&t, seconds(60)), Ok(Some(Status.Exited(0))))

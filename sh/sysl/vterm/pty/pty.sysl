@@ -24,7 +24,7 @@ module sh.sysl.vterm.pty
 import sh.sysl.vterm.Terminal
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, NotOpen}
-import sysl.io.{FdReader, Reader, Writer, fd_reader}
+import sysl.io.{FdReader, Reader, fd_reader}
 import sysl.io.wait.{Interest, ready}
 import sysl.posix.tty.{WindowSize, open_pty, set_window_size}
 import sysl.process.{Session, Spawned, Status, Var, spawn}
@@ -39,12 +39,13 @@ private const chunk_bytes: usize = 65536
 private const pump_bytes: usize = 262144
 
 /** How often a wait looks up: for room to send input still held, and for the program's end. */
-private const step: Duration = millis(10)
+private val step = millis(10)
 
 /** How long after a program's end its last output may still be on its way through the terminal. */
-private const settling: Duration = millis(50)
+private val settling = millis(50)
 
-private const none_at_all: Duration = millis(0)
+/** No time at all: a wait that asks once. */
+private val none_at_all = millis(0)
 
 /** A program on a pseudo-terminal, held as `&Pty`.
  *
