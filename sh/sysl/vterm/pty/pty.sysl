@@ -1,0 +1,282 @@
+module sh.sysl.vterm.pty
+@requires(posix, libc)
+
+/** The hosted layer: a program -- a shell, usually -- running on a pseudo-terminal, its output fed to
+ * a `Terminal` and the terminal's input sent to it.
+ *
+ *     var screen = terminal(24, 80)
+ *     var shell = spawn_shell("/bin/zsh", size = WindowSize(24, 80))?
+ *
+ *     while !shell.ended()
+ *         shell.pump(&screen, millis(16))?      // what the shell wrote, onto the screen
+ *         shell.write(typed)?                   // what `encode_key` made of the keys pressed
+ *
+ *     val how = shell.wait(&screen, seconds(1))?
+ *
+ * **Nothing here waits longer than it is told to.** `write` hands over what the terminal has room
+ * for and keeps the rest for later calls, `pump` and `wait` take a time limit, and `status` asks once.
+ * So one thread can draw a window and host its shell.
+ *
+ * It is a module of its own because it is the one part that needs an operating system: a program
+ * without one imports `sh.sysl.vterm` and is charged nothing for this.
+ */
+
+import sh.sysl.vterm.Terminal
+import sysl.buf.{Buf, buf}
+import sysl.fs.{File, IoError, NotOpen}
+import sysl.io.{FdReader, Reader, Writer, fd_reader}
+import sysl.io.wait.{Interest, ready}
+import sysl.posix.tty.{WindowSize, open_pty, set_window_size}
+import sysl.process.{Session, Spawned, Status, Var, spawn}
+import sysl.time.{Duration, millis, monotonic, sleep}
+
+/** The most one read takes. */
+private const chunk_bytes: usize = 65536
+
+/** How much one `pump` feeds before it answers although more is waiting, so that a program writing
+ * without end cannot keep the caller from drawing.
+ */
+private const pump_bytes: usize = 262144
+
+/** How often a wait looks up: for room to send input still held, and for the program's end. */
+private const step: Duration = millis(10)
+
+/** How long after a program's end its last output may still be on its way through the terminal. */
+private const settling: Duration = millis(50)
+
+private const none_at_all: Duration = millis(0)
+
+/** A program on a pseudo-terminal, held as `&Pty`.
+ *
+ * **Dropping one closes it**: the terminal hangs up, so the program is sent `HUP`, and one still
+ * running after that is asked to stop, then made to, and reaped.
+ */
+struct Pty
+    private controller: File
+    private child: &Spawned
+    private reader: FdReader
+    private room: []u8
+    /** Input the terminal has not had room for yet, from `sent` on. */
+    private outgoing: Buf[u8]
+    private sent: usize
+    private over: bool
+end Pty
+
+/** Starts `shell` with `args` on a new pseudo-terminal of `size`, as the leader of a session of its
+ * own whose controlling terminal it is and with its three standard streams on it.
+ *
+ * `shell` is a path, or a name looked up on `PATH`. It runs in `dir` ("" for this program's own
+ * directory) with this program's environment and `env` over it. **`TERM` is `xterm-256color` and
+ * `COLORTERM` is `truecolor`**, which is what `Terminal` answers to, unless `env` says otherwise: what
+ * this program inherited describes the terminal *it* was started from, if there was one.
+ *
+ * A program that cannot be started is the error `sysl.process.spawn` gives (`NotFound`,
+ * `NotPermitted`), and leaves nothing open.
+ */
+spawn_shell(shell: string, args: []const string = [], dir: string = "", env: []const Var = [],
+            size: WindowSize = WindowSize(24, 80)) -> Result[&Pty, IoError]
+    var pair = open_pty()?
+    val fd = pair.controller.fd()?
+
+    set_window_size(fd, size)?
+
+    val vars: Buf[Var] = buf()
+
+    for v in [Var("TERM", "xterm-256color"), Var("COLORTERM", "truecolor")]
+        if !names(env, v.name) then vars.push(v)
+
+    vars.extend(env)
+
+    val child = spawn(shell, args, dir = dir, env = vars.view(),
+                      session = Session.New(pair.secondary))?
+    val p = Pty(pair.controller, child, fd_reader(fd), [0; chunk_bytes], buf(), 0, false)
+
+    // The controller's input ends only when nobody holds the secondary, this program included.
+    pair.secondary.close()?
+
+    Ok(p)
+end spawn_shell
+
+private names(env: []const Var, name: string) -> bool
+    for v in env
+        if v.name == name then return true
+
+    false
+
+impl Pty
+    /** The program's process id, which is its session's and its process group's too. */
+    pid(self) -> int = self.child.pid()
+
+    /** The controller's descriptor, for an event loop to watch; `NotOpen` once closed. Reading it is
+     * `pump`'s business.
+     */
+    fd(self) -> Result[int, IoError] = self.controller.fd()
+
+    /** Whether the terminal's output has ended: everything that held it is gone, or it was closed.
+     * What there was has all been fed.
+     */
+    ended(self) -> bool = self.over
+
+    /** How many bytes of input wait for the terminal to have room for them. */
+    unsent(self) -> usize = self.outgoing.len() - self.sent
+
+    /** Tells the program its terminal is now `rows` by `cols`, which sends its foreground job
+     * `WINCH`. The caller resizes its `Terminal` too.
+     */
+    resize(self, rows: int, cols: int) -> Result[unit, IoError] =
+        set_window_size(self.controller.fd()?, WindowSize(rows, cols))
+
+    /** Sends `bytes` to the program as typed, and **never waits**: what the terminal has no room for,
+     * because the program is not reading, is kept and sent by later calls of `write`, `pump` and
+     * `wait`. `NotOpen` once closed.
+     */
+    write(*self, bytes: []const u8) -> Result[unit, IoError]
+        self.controller.fd()?
+        self.outgoing.extend(bytes)
+        self.send()
+
+    /** Feeds `t` what the program has written, waiting up to `timeout` for there to be something,
+     * and sends back what the program asked `t` for (its device attributes, the cursor's position).
+     * Answers how many bytes were fed: 0 when the time ran out or the output has `ended`.
+     *
+     * One call feeds a few hundred kilobytes at most, so call it again while it answers more than 0.
+     */
+    @blocks
+    pump(*self, t: *Terminal, timeout: Duration) -> Result[usize, IoError]
+        if self.over || !self.arrived(timeout)? then return Ok(0)
+
+        val fd = self.controller.fd()?
+        var fed: usize = 0
+
+        loop
+            val got = self.reader.read(self.room)
+
+            // End of input, which macOS reports as an empty read and Linux as a failed one (`EIO`).
+            // The descriptor is this value's own and was ready, so a failure has no other meaning.
+            if got.len == 0
+                self.over = true
+                self.outgoing.clear()
+                self.sent = 0
+                break
+            end if
+
+            t.feed(got)
+            fed += got.len
+            self.outgoing.extend(t.take_replies().view())
+            self.send_quietly()
+
+            if fed >= pump_bytes || !ready(fd, Interest.Readable, none_at_all)? then break
+        end loop
+
+        Ok(fed)
+    end pump
+
+    /** How the program ended, or `None` while it runs; it does not wait.
+     *
+     * macOS holds a program in its exit until its output has been read, so one that has written
+     * something still runs, by this, until `pump` has taken it.
+     */
+    status(self) -> Result[Option[Status], IoError] = self.child.try_wait()
+
+    /** Waits up to `timeout` for the program to end, feeding `t` what it writes meanwhile, and says
+     * how it ended; `None` if it is still running. Its last output is on `t` by then.
+     */
+    @blocks
+    wait(*self, t: *Terminal, timeout: Duration) -> Result[Option[Status], IoError]
+        val deadline = monotonic() + timeout
+
+        loop
+            val how = self.status()?
+
+            if how.is_some()
+                // A job left behind may hold the terminal open, so its end is not waited for.
+                while monotonic() < deadline && self.pump(t, settling)? > 0
+                    ()
+
+                return Ok(how)
+            end if
+
+            val left = deadline - monotonic()
+
+            if left <= none_at_all then return Ok(None)
+
+            if self.over then sleep(millis(1)) else self.pump(t, shorter(left, step))?
+        end loop
+    end wait
+
+    /** Sends the program the signal numbered `signal`. One already seen to have ended is not
+     * signalled.
+     */
+    kill(self, signal: int = 15) -> Result[unit, IoError] = self.child.kill(signal)
+
+    /** Closes the terminal, as closing a terminal's window does: the program's session is sent `HUP`,
+     * and output not yet fed is lost. `wait` still says how the program ended. Closing twice is
+     * allowed.
+     */
+    close(*self) -> Result[unit, IoError]
+        self.over = true
+        self.outgoing.clear()
+        self.sent = 0
+        self.controller.close()
+    end close
+
+    // Whether there is output to read within `timeout`, sending held input as room appears.
+    @blocks
+    private arrived(*self, timeout: Duration) -> Result[bool, IoError]
+        val fd = self.controller.fd()?
+        val deadline = monotonic() + timeout
+        var left = timeout
+
+        loop
+            self.send_quietly()
+
+            val turn = if self.unsent() > 0 then shorter(left, step) else left
+
+            if ready(fd, Interest.Readable, turn)? then return Ok(true)
+
+            left = deadline - monotonic()
+
+            if left <= none_at_all then return Ok(false)
+        end loop
+    end arrived
+
+    // Sends held input for as long as the terminal has room. Being ready to be written promises room
+    // for one byte and no more, and a longer write would wait for the rest, so it goes a byte at a
+    // time. Input that cannot be delivered is dropped with the error that says why.
+    private send(*self) -> Result[unit, IoError]
+        val fd = self.controller.fd()?
+
+        while self.sent < self.outgoing.len()
+            if !ready(fd, Interest.Writable, none_at_all)? then return Ok(())
+
+            self.controller.write(self.outgoing.view()[self.sent..<self.sent + 1])
+
+            val r = self.controller.flush()
+
+            if r.is_err()
+                self.outgoing.clear()
+                self.sent = 0
+                return r
+            end if
+
+            self.sent += 1
+        end while
+
+        self.outgoing.clear()
+        self.sent = 0
+        Ok(())
+    end send
+
+    // `send` where a failure says only that the program has gone, which reading its output tells.
+    private send_quietly(*self)
+        val _ = self.send()
+end Pty
+
+private shorter(a: Duration, b: Duration) -> Duration = if a < b then a else b
+
+impl Drop for Pty
+    // The terminal goes first: macOS never finishes the exit of a program whose output is unread
+    // while the controller is open, and dropping the `Spawned` waits for that exit.
+    drop(self)
+        var c = self.controller
+        val _ = c.close()

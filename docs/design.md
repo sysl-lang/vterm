@@ -38,7 +38,9 @@ writes back to the PTY.
 
 ## Module layout
 
-All of it is module `sh.sysl.vterm`, one file per concern:
+All of it but the PTY host is module `sh.sysl.vterm`, one file per concern. The host is a module of
+its own, `sh.sysl.vterm.pty`, because a capability is a property of a module: `@requires(posix, libc)`
+on it leaves the core usable by a program with no operating system.
 
 | file | what |
 |---|---|
@@ -51,7 +53,7 @@ All of it is module `sh.sysl.vterm`, one file per concern:
 | `dispatch.sysl` | the control functions applied to the screen (C0, ESC, CSI, OSC, SGR, modes, replies) |
 | `links.sysl` | OSC 8 link table and plain-URL detection across wrapped rows |
 | `input.sysl` | key, mouse and paste encoding by the current modes |
-| `pty.sysl` | the hosted layer: a shell on a pseudo-terminal (see *The hosted PTY*) |
+| `pty/pty.sysl` | the hosted layer: a shell on a pseudo-terminal (see *The hosted PTY*) |
 
 ## The parser
 
@@ -177,24 +179,42 @@ byte, so streaming output pays nothing.
 
 ## The hosted PTY
 
-`pty.sysl` is the only file touching the OS, and it needs from the standard library:
+`pty.sysl` is the only file touching the OS. It has no C and declares no `extern`; what it needs is the
+standard library's, from sysl 0.23.0:
 
-| need | POSIX | library |
-|---|---|---|
-| open a controller/secondary pair | `posix_openpt` + `grantpt` + `unlockpt` + `ptsname` (or `openpty`) | **missing** |
-| set the window size | `ioctl(TIOCSWINSZ)` | **missing** (`sysl.posix.tty.window_size` only reads) |
-| start a shell as a session leader whose controlling terminal is the secondary, with fds 0/1/2 on it, in a directory, with an environment | `fork`, `setsid`, `ioctl(TIOCSCTTY)`, `dup2`, `chdir`, `execve` (or `posix_spawn` with `POSIX_SPAWN_SETSID`) | **missing** (`spawn` sets fds, dir, env and a process group, not a session or controlling terminal) |
-| read and write the controller without blocking the UI | `read`/`write`/`poll` on a descriptor | to check |
-| reap the shell | `waitpid` | present (`Spawned.wait`/`try_wait`) |
-
-The API it will offer once those exist:
+| need | library |
+|---|---|
+| open a controller/secondary pair | `sysl.posix.tty.open_pty` |
+| set the window size | `sysl.posix.tty.set_window_size` |
+| start a shell leading a session whose controlling terminal is the secondary | `sysl.process.spawn(.., session = Session.New(..))` |
+| read what has arrived, without waiting for more | `sysl.io.fd_reader`, after `sysl.io.wait.ready` |
+| reap the shell | `Spawned.try_wait` |
 
 ```
-struct Pty { controller: File, child: Spawned }
-spawn_shell(shell: string, args, dir: string, env: []Var, size: WindowSize) -> Result[&Pty, IoError]
-Pty.resize(rows, cols)
-Pty.read(buf) / Pty.write(bytes)
+spawn_shell(shell, args, dir, env, size) -> Result[&Pty, IoError]
+
+Pty.pump(t: *Terminal, timeout) -> Result[usize, IoError]     // output onto `t`, `t`'s replies back
+Pty.write(bytes) -> Result[unit, IoError]                     // typed input
+Pty.resize(rows, cols) -> Result[unit, IoError]
+Pty.status() / Pty.wait(t, timeout) -> Result[Option[Status], IoError]
+Pty.ended() / Pty.unsent() / Pty.pid() / Pty.fd()
+Pty.kill(signal) / Pty.close()
 ```
 
-Until the library has the three missing pieces, `pty.sysl` is not written: the gap is reported
-(Rule 9), and no C is added to this package.
+- **No call waits longer than it is told to**, so one thread can draw a window and host its shell.
+  `pump` answers after a few hundred kilobytes even when there is more, so a flood of output cannot
+  stop the drawing.
+- **`write` never waits.** A program that is not reading leaves the terminal's input queue full, and
+  a plain write would then wait for it -- for ever, if the program is itself waiting for its output to
+  be read. What does not fit is kept (`unsent`) and sent by later calls. A descriptor that polls
+  writable promises room for one byte, so input goes a byte at a time; the library has no
+  non-blocking mode for a `File`, which would let a long paste go in larger pieces.
+- **The end of the output** is an empty read on macOS and `EIO` on Linux, and both are the end. The
+  Linux half follows its documentation and has not been run.
+- **`wait` reads while it waits.** macOS holds a program in its exit until its terminal output has
+  been read, so waiting without reading would not return. A background job that keeps the terminal
+  open does not hold `wait` up once the shell itself has ended.
+- **Closing** hangs the terminal up, which sends the session `HUP`. Dropping the `Pty` closes it
+  first and only then ends and reaps the program, for the same macOS reason.
+- **`TERM` and `COLORTERM`** are `xterm-256color` and `truecolor` unless the caller's `env` names
+  them: what this program inherited describes another terminal, or none.

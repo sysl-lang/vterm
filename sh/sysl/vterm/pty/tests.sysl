@@ -1,0 +1,281 @@
+module sh.sysl.vterm.pty
+@tests
+
+import sh.sysl.vterm.{Color, Terminal, terminal}
+import sysl.fs.{IoError, NotFound, NotOpen}
+import sysl.process.{Status, Var, pipe, run}
+import sysl.posix.tty.WindowSize
+import sysl.text.{Search, Text}
+import sysl.time.{Duration, millis, monotonic, seconds}
+
+// Real programs on real pseudo-terminals, asserted by what the grid shows and how they ended. Each is
+// `sh -c` with a script of its own, which reads nobody's shell configuration. Every wait has a limit,
+// and each test has one over that, so a host that hangs fails rather than hanging the run.
+
+private const patience: Duration = seconds(15)
+
+private hosted(script: string, rows: int = 24, cols: int = 80) -> &Pty =
+    spawn_shell("sh", ["-c", script], size = WindowSize(rows, cols)).unwrap()
+
+// Everything `t` keeps, scrollback and screen, a line each.
+private shown(t: *Terminal) -> string
+    var all = ""
+
+    for i in 0..<t.line_count()
+        all = all + t.row_text(t.line(i)) + "\n"
+
+    all
+
+// Whether `want` came to be shown within `patience`.
+private until(p: &Pty, t: *Terminal, want: string) -> bool
+    val deadline = monotonic() + patience
+
+    while monotonic() < deadline
+        if shown(t).contains(want) then return true
+        if p.ended() then return false
+
+        p.pump(t, millis(50)).unwrap()
+
+    false
+end until
+
+private refusal(started: Result[&Pty, IoError]) -> Option[IoError] = started match
+    Ok(_) -> None
+    Err(e) -> Some(e)
+
+// The lowest descriptor free, which is what a leak would raise.
+private next_descriptor() -> int
+    val (r, _) = pipe().unwrap()
+
+    r.fd().unwrap()
+
+@test("a program's output is on the grid, its control sequences acted on", timeout: 30)
+pty_output_reaches_the_grid()
+    var t = terminal(24, 80)
+    val p = hosted("printf 'plain\\n\\033[31mred\\033[0m\\n\\033[5;10Hthere'")
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(0), "plain")
+    assert_eq(t.text(1), "red")
+    assert(t.cell(1, 0).pen.fg == Color.Indexed(1), "drawn in red")
+    assert(t.cell(0, 0).pen.fg == Color.Default, "and only that")
+    assert_eq(t.text(4), "         there")
+
+@test("typed input is echoed onto the grid and read by the program", timeout: 30)
+pty_input_is_echoed_and_read()
+    var t = terminal(24, 80)
+    val p = hosted("read line; echo \"got:$line\"")
+
+    // The terminal echoes before the program has read a thing: no line has been finished.
+    p.write("hel".bytes).unwrap()
+    assert(until(p, &t, "hel"), "echoed")
+    assert_eq(t.x, 3)
+
+    p.write("lo\r".bytes).unwrap()
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(0), "hello")
+    assert_eq(t.text(1), "got:hello")
+end pty_input_is_echoed_and_read
+
+@test("the program's terminal has the size, the type, the directory and the environment asked for",
+      timeout: 30)
+pty_what_the_program_sees()
+    var t = terminal(24, 80)
+    val p = spawn_shell("sh", ["-c", "stty size; echo $TERM $COLORTERM $EXTRA; pwd; echo $1", "sh", "a b"],
+                        dir = "/", env = [Var("EXTRA", "more")], size = WindowSize(31, 97)).unwrap()
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(0), "31 97")
+    assert_eq(t.text(1), "xterm-256color truecolor more")
+    assert_eq(t.text(2), "/")
+    assert_eq(t.text(3), "a b")
+end pty_what_the_program_sees
+
+@test("a TERM the caller names is the one the program gets", timeout: 30)
+pty_term_can_be_named()
+    var t = terminal(24, 80)
+    val p = spawn_shell("sh", ["-c", "echo $TERM $COLORTERM"], env = [Var("TERM", "vt100")]).unwrap()
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(0), "vt100 truecolor")
+
+@test("a resize is seen by the running program, which is sent WINCH", timeout: 30)
+pty_resize_reaches_the_program()
+    var t = terminal(24, 80)
+    val p = hosted("trap 'stty size; exit 0' WINCH; echo ready; while :; do sleep 0.05; done")
+
+    assert(until(p, &t, "ready"), "the trap is set")
+
+    t.resize(30, 101)
+    p.resize(30, 101).unwrap()
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(1), "30 101")
+
+@test("a size a terminal cannot have is refused, at the start and later", timeout: 30)
+pty_bad_sizes_refused()
+    assert_eq(refusal(spawn_shell("sh", ["-c", "exit 0"], size = WindowSize(0, 80))),
+              Some(IoError.Other(22)))
+
+    var t = terminal(24, 80)
+    val p = hosted("read line; stty size")
+
+    assert_eq(p.resize(24, 0), Err(IoError.Other(22)))
+    p.write("\r".bytes).unwrap()
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(1), "24 80")
+end pty_bad_sizes_refused
+
+@test("an exit code is reported, and again when asked again", timeout: 30)
+pty_exit_code()
+    var t = terminal(24, 80)
+    val p = hosted("echo bye; exit 3")
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(3))))
+    assert_eq(t.text(0), "bye")
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(3))))
+    assert_eq(p.status(), Ok(Some(Status.Exited(3))))
+    assert(p.ended(), "nothing holds the terminal any more")
+    assert_eq(p.pump(&t, patience), Ok(0))
+
+@test("a program killed by a signal is reported as that, whoever sent it", timeout: 30)
+pty_killed_by_a_signal()
+    var t = terminal(24, 80)
+    val own = hosted("echo going; kill -TERM $$; sleep 30")
+
+    assert_eq(own.wait(&t, patience), Ok(Some(Status.Signalled(15))))
+    assert_eq(t.text(0), "going")
+
+    val p = hosted("exec sleep 30")
+
+    assert_eq(p.status(), Ok(None))
+    p.kill(9).unwrap()
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Signalled(9))))
+end pty_killed_by_a_signal
+
+@test("a program that cannot be started is an error that leaves nothing open", timeout: 30)
+pty_cannot_be_started()
+    val before = next_descriptor()
+
+    for _ in 0..<20
+        assert_eq(refusal(spawn_shell("/no/such/shell")), Some(NotFound))
+
+    assert(refusal(spawn_shell("sh", ["-c", "exit 0"], dir = "/no/such/dir")).is_some(),
+           "nor can one in a directory that is not there")
+    assert_eq(next_descriptor(), before)
+
+@test("closing early hangs the program up, whatever output is unread", timeout: 30)
+pty_closing_early()
+    var t = terminal(24, 80)
+    val p = hosted("echo ready; while :; do echo unread; sleep 0.01; done")
+
+    assert(until(p, &t, "ready"), "running")
+    p.close().unwrap()
+
+    assert(p.ended(), "a closed terminal has no more output")
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Signalled(1))))
+    assert_eq(p.write("x".bytes), Err(NotOpen))
+    assert_eq(p.resize(30, 100), Err(NotOpen))
+    assert_eq(p.fd(), Err(NotOpen))
+    assert_eq(p.pump(&t, patience), Ok(0))
+    p.close().unwrap()
+end pty_closing_early
+
+// Starts a program that ignores `HUP` and leaves output unread, and lets go of it: its pid.
+private abandoned() -> int
+    var t = terminal(24, 80)
+    val p = hosted("trap '' HUP; echo ready; echo unread; while :; do sleep 0.05; done")
+
+    assert(until(p, &t, "ready"), "running")
+    p.pid()
+
+@test("dropping the host ends and reaps a program that ignores the hangup", timeout: 60)
+pty_dropping_ends_the_program()
+    val before = next_descriptor()
+    val pid = abandoned()
+
+    assert(!run("sh", ["-c", s"kill -0 $pid 2>/dev/null"]).unwrap().ok(), "the program is gone")
+    assert_eq(next_descriptor(), before)
+
+@test("output far larger than the terminal's buffer arrives whole and in order", timeout: 120)
+pty_large_output()
+    var t = terminal(24, 80, 60000)
+    val p = hosted("awk 'BEGIN { for (i = 1; i <= 60000; i++) print i }'")
+
+    // Left alone at first, so that the program fills the buffer and has to wait for a reader.
+    sysl.time.sleep(millis(200))
+    assert_eq(p.status(), Ok(None))
+
+    assert_eq(p.wait(&t, seconds(60)), Ok(Some(Status.Exited(0))))
+
+    // Rows below the last line are the screen's blank ones.
+    for i in 0..<60000
+        assert_eq(t.row_text(t.line(i)), s"${i + 1}")
+
+    assert_eq(t.row_text(t.line(60000)), "")
+end pty_large_output
+
+@test("a program that writes without end does not keep a pump from answering", timeout: 60)
+pty_a_flood_does_not_hold_the_caller()
+    var t = terminal(24, 80)
+    val p = hosted("while :; do echo flood; done")
+
+    for _ in 0..<5
+        assert(p.pump(&t, patience).unwrap() > 0, "some of it was fed")
+
+    assert_eq(p.wait(&t, millis(50)), Ok(None))
+    p.close().unwrap()
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Signalled(1))))
+
+@test("input a program is not reading is held, not waited on, and all arrives once it reads",
+      timeout: 60)
+pty_input_nobody_reads()
+    var t = terminal(24, 80)
+    val p = hosted("stty raw -echo; echo ready; sleep 1; head -c 50000 | fold -w 10 | sort | uniq -c")
+
+    assert(until(p, &t, "ready"), "running")
+
+    val began = monotonic()
+
+    p.write("0123456789".repeat(5000).bytes).unwrap()
+
+    assert(monotonic() - began < millis(900), "the write did not wait for the reader")
+    assert(p.unsent() > 0, "more than the terminal had room for")
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+
+    // One line, counted 5000 times: nothing lost and nothing out of order.
+    assert(shown(&t).contains("5000 0123456789"), s"counted: ${shown(&t).trim()}")
+    assert_eq(p.unsent(), 0)
+end pty_input_nobody_reads
+
+@test("what a program asks the terminal is answered to it", timeout: 30)
+pty_replies_are_sent()
+    var t = terminal(24, 80)
+    val p = hosted("stty raw -echo; printf 'ab\\033[6n'; r=$(head -c 6 | tr '\\033' E); echo \"<$r>\"")
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(t.text(0), "ab<E[1;3R>")
+
+@test("waiting on a quiet program ends when its time does", timeout: 30)
+pty_waits_are_limited()
+    var t = terminal(24, 80)
+    val p = hosted("exec sleep 30")
+    val began = monotonic()
+
+    assert_eq(p.pump(&t, millis(100)), Ok(0))
+    assert(monotonic() - began >= millis(100), "and not before")
+    assert_eq(p.wait(&t, millis(100)), Ok(None))
+    assert_eq(p.wait(&t, millis(0)), Ok(None))
+    assert(monotonic() - began < seconds(5), "three short waits")
+    assert(!p.ended(), "still running")
+
+@test("a job left behind holding the terminal does not hold up the shell's end", timeout: 30)
+pty_a_job_left_behind()
+    var t = terminal(24, 80)
+    val p = hosted("(trap '' HUP; exec sleep 5) & echo bye; exit 4")
+    val began = monotonic()
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(4))))
+    assert(monotonic() - began < seconds(4), "the job was not waited for")
+    assert_eq(t.text(0), "bye")
