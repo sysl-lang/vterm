@@ -165,6 +165,14 @@ pty_cannot_be_started()
            "nor can one in a directory that is not there")
     assert_eq(next_descriptor(), before)
 
+@test("a host holds one descriptor, the terminal's own side being the program's alone", timeout: 30)
+pty_holds_one_descriptor()
+    val before = next_descriptor()
+    val p = hosted("exec sleep 30")
+
+    assert_eq(p.fd(), Ok(before))
+    assert_eq(next_descriptor(), before + 1)
+
 @test("closing early hangs the program up, whatever output is unread", timeout: 30)
 pty_closing_early()
     var t = terminal(24, 80)
@@ -219,10 +227,13 @@ end pty_large_output
 @test("a program that writes without end does not keep a pump from answering", timeout: 60)
 pty_a_flood_does_not_hold_the_caller()
     var t = terminal(24, 80)
-    val p = hosted("while :; do echo flood; done")
+    val p = hosted("exec yes flood")
 
-    for _ in 0..<5
-        assert(p.pump(&t, patience).unwrap() > 0, "some of it was fed")
+    for _ in 0..<20
+        val fed = p.pump(&t, patience).unwrap()
+
+        assert(fed > 0, "some of it was fed")
+        assert(fed < 400000, s"and $fed bytes is not too much of it")
 
     assert_eq(p.wait(&t, millis(50)), Ok(None))
     p.close().unwrap()

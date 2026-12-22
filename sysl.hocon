@@ -9,18 +9,19 @@
 //       vterm { git = "github.com/sysl-lang/vterm", version = "0.1.0" }
 //     }
 //
-// The module a program imports is `sh.sysl.vterm`.
+// The module a program imports is `sh.sysl.vterm`, and `sh.sysl.vterm.pty` for a shell to host in it.
 
 package {
   name    = "vterm"
   version = "0.1.0"
 
-  // The compiler this was written and tested with.
-  sysl = "0.22.0"
+  // The first release whose library opens a pseudo-terminal and starts a program on one.
+  sysl = "0.23.0"
 }
 
-// The grid, the scrollback and the link table grow with what the program writes. Nothing here
-// opens, reads or writes anything: the bytes come from, and the replies go to, the caller.
+// The grid, the scrollback and the link table grow with what the program writes. The core
+// opens, reads and writes nothing, so a heap is all it needs; `sh.sysl.vterm.pty` states for itself
+// that it wants a POSIX system, which a program not importing it is not asked for.
 requires {
   heap = true
 }
