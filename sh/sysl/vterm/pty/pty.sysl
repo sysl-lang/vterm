@@ -188,13 +188,14 @@ impl Pty
     // `more` says so of what has been fed. `more` is asked after each read, so there is always one.
     @blocks
     private feed_while(*self, t: *Terminal, room: []u8, more: &Fn(usize) -> bool) -> Result[usize, IoError]
-        val fd = self.controller.fd()?
         var fed: usize = 0
 
         loop
             val got = self.reader.read(room)
 
-            // Ready, and yet nothing there: not the end.
+            // Nothing there now, which is not the end. The controller does not block, so the read
+            // itself says so: asking `ready` before each would cost as much as the read, and macOS
+            // hands out a kilobyte at a time.
             if self.reader.would_block() then break
 
             // End of input, which macOS reports as an empty read and Linux as a failed one (`EIO`).
@@ -210,7 +211,7 @@ impl Pty
             self.outgoing.extend(t.take_replies().view())
             self.send_quietly()
 
-            if !more(fed) || !ready(fd, Interest.Readable, none_at_all)? then break
+            if !more(fed) then break
         end loop
 
         Ok(fed)

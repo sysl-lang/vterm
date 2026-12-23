@@ -3,6 +3,7 @@ module sh.sysl.vterm.pty
 
 import sh.sysl.vterm.{Color, Terminal, terminal}
 import sysl.fs.{IoError, NotFound, NotOpen, read_bytes, remove_file, temp_file}
+import sysl.io.wait.{Interest, ready}
 import sysl.process.{Status, Var, pipe, run}
 import sysl.buf.{Buf, buf}
 import sysl.posix.tty.WindowSize
@@ -32,7 +33,11 @@ private until(p: &Pty, t: *Terminal, want: string) -> bool
     val deadline = monotonic() + patience
 
     while monotonic() < deadline
-        if shown(t).contains(want) then return true
+        // The screen alone: all that is kept, looked through after every read of a long output, would
+        // be most of the time this has.
+        for y in 0..<t.rows
+            if t.text(y).contains(want) then return true
+
         if p.ended() then return false
 
         p.pump(t, millis(50)).unwrap()
@@ -282,28 +287,23 @@ end pty_pump_keeps_to_its_time
 @test("a pump with time to spare feeds more than the bytes one without a time stops at", timeout: 60)
 pty_pump_by_time_has_no_byte_limit()
     var t = terminal(24, 80, 0)
-    val p = hosted("yes 2>/dev/null | head -c 400000; echo end; exec sleep 30")
+    val p = hosted("yes 2>/dev/null | head -c 400000; echo end")
+    val fd = p.fd().unwrap()
 
-    // The clock stands still, so only having caught up with the program ends a pump, and asking it
-    // takes long enough for the program to stay ahead.
+    // The clock stands still, and answers only when there is more to read or the program has gone: so
+    // the pump is never ahead of the program, and neither the time nor that can end it.
     val still: &Fn() -> Duration = () ->
-        sleep(millis(1))
+        ready(fd, Interest.Readable, patience).unwrap()
         millis(0)
-    var most = 0usize
+    val fed = p.pump_by(&t, patience, millis(1), still).unwrap()
 
-    while t.text(22) != "end"
-        val n = p.pump_by(&t, patience, millis(1), still).unwrap()
-
-        assert(n > 0, "the end is still to come")
-
-        if n > most then most = n
-
-    assert(most > 262144, s"$most bytes at most")
+    assert(fed > 262144, s"$fed bytes in one pump")
+    assert(p.ended(), "all there was")
 
     // 200000 lines, the last one and the empty one after it, less the 24 on the screen. **Not the
     // bytes**: macOS's terminal sends a carriage return again now and then when it has filled up.
     assert_eq(t.lines_dropped(), 199978)
-    assert_eq(p.pump(&t, millis(20), millis(20)), Ok(0))
+    assert_eq(t.text(22), "end")
 end pty_pump_by_time_has_no_byte_limit
 
 @test("pumps of no time at all lose nothing and repeat nothing", timeout: 60)

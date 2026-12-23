@@ -483,12 +483,14 @@ impl Terminal
     // The row that has just left the scrollback is not used again: whoever still holds it -- a
     // selection does -- knows its line by it, and would find that line on the screen.
     private[vterm] entering(*self) -> Row
-        val blank = blank_cell(self.pen)
+        val n = usize(self.cols)
 
-        if self.blanks.len() != usize(self.cols) || self.blanks[0] != blank
+        // The background is all of the pen that a blank keeps, and all that is compared: whole cells
+        // compared here were a seventh of what a line costs.
+        if self.blanks.len() != n || self.blanks[0].pen.bg != self.pen.bg
             self.blanks = blank_row(self.cols, self.pen).cells
 
-        val cells = buf_with_capacity(usize(self.cols), blank)
+        val cells = buf_with_capacity(n, self.blanks[0])
 
         cells.extend(self.blanks.view())
         Row(cells, false)
