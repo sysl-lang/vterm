@@ -282,18 +282,27 @@ end pty_pump_keeps_to_its_time
 @test("a pump with time to spare feeds more than the bytes one without a time stops at", timeout: 60)
 pty_pump_by_time_has_no_byte_limit()
     var t = terminal(24, 80, 0)
-    val p = hosted("yes | head -c 400000; exec sleep 30")
-    val still: &Fn() -> Duration = () -> millis(0)
-    var fed = 0usize
+    val p = hosted("yes 2>/dev/null | head -c 400000; echo end; exec sleep 30")
 
-    // The clock stands still, so only having caught up with the program ends a pump.
-    while fed < 600000
+    // The clock stands still, so only having caught up with the program ends a pump, and asking it
+    // takes long enough for the program to stay ahead.
+    val still: &Fn() -> Duration = () ->
+        sleep(millis(1))
+        millis(0)
+    var most = 0usize
+
+    while t.text(22) != "end"
         val n = p.pump_by(&t, patience, millis(1), still).unwrap()
 
-        assert(n > 0, s"$fed bytes and no more")
-        fed += n
+        assert(n > 0, "the end is still to come")
 
-    assert_eq(fed, 600000)
+        if n > most then most = n
+
+    assert(most > 262144, s"$most bytes at most")
+
+    // 200000 lines, the last one and the empty one after it, less the 24 on the screen. **Not the
+    // bytes**: macOS's terminal sends a carriage return again now and then when it has filled up.
+    assert_eq(t.lines_dropped(), 199978)
     assert_eq(p.pump(&t, millis(20), millis(20)), Ok(0))
 end pty_pump_by_time_has_no_byte_limit
 
