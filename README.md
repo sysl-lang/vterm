@@ -10,7 +10,7 @@ shell on a pseudo-terminal and connects the two. It is the core of the terminal 
 
 ```
 dependencies {
-  vterm { git = "github.com/sysl-lang/vterm", version = "0.1.1" }
+  vterm { git = "github.com/sysl-lang/vterm", version = "0.1.2" }
 }
 ```
 
@@ -45,6 +45,18 @@ println(shell.wait(&t, seconds(1)))       // how it ended
 ```
 
 No call waits longer than it is told to, so the thread that draws the terminal can host its shell.
+
+Finding text, a bounded piece at a time, newest first, across wrapped lines:
+
+```sysl
+var q = search("error", ignore_case = true)
+
+while q.step(&t)                          // about 2000 rows a call; one call a frame will do
+    ()
+
+for r in q.ranges(&t)                     // oldest first, in the lines' numbers as they are now
+    println(t.row_text(t.line(r.from_line)))
+```
 
 The design -- the parser's state machine, the cell model, scrollback, wide and combining characters,
 the reflow policy, the link API and the PTY layer -- is in [docs/design.md](docs/design.md).

@@ -45,6 +45,8 @@ struct Terminal
     /** DECSCUSR's cursor style, 0-6. */
     cursor_style: int
     bells: int
+    /** How many times the lines have been renumbered other than by the oldest being dropped. */
+    renumbered: u64
 end Terminal
 
 /** A terminal of `rows` by `cols` with `scrollback_rows` of scrollback (0 keeps none). */
@@ -52,9 +54,9 @@ terminal(rows: int, cols: int, scrollback_rows: int = 10000) -> Terminal
     val r = if rows < 1 then 1 else rows
     val c = if cols < 1 then 1 else cols
     var t = Terminal(r, c, screen_rows(r, c), screen_rows(r, c), false,
-                     Scrollback(buf(), 0, usize(scrollback_rows)), 0, 0, false, plain_pen(),
+                     Scrollback(buf(), 0, usize(scrollback_rows), 0), 0, 0, false, plain_pen(),
                      fresh_saved(), fresh_saved(), 0, r - 1, buf(), default_modes(), parser(), utf8(),
-                     buf(), buf(), buf(), buf(), buf(), "", 0x42, 0x42, 0, 0, 0, 0)
+                     buf(), buf(), buf(), buf(), buf(), "", 0x42, 0x42, 0, 0, 0, 0, 0)
 
     t.reset_tabs()
     t
@@ -159,6 +161,20 @@ impl Terminal
 
     /** The row the view shows at its line `i`. */
     visible_row(self, i: int) -> Row = self.line(self.view_line(i))
+
+    /** How many lines have been dropped from the old end of the scrollback, ever. A line's number
+     * plus this stays that line's while output arrives, until `numbering` changes.
+     */
+    lines_dropped(self) -> u64 = self.scrollback.dropped
+
+    /** Changes when the lines are renumbered some other way: a new size, or a reset. */
+    numbering(self) -> u64 = self.renumbered
+
+    /** Scrolls the view so that line `a` is in it, in the middle where there is room round it. */
+    show_line(*self, a: int)
+        val top = a - self.rows / 2
+
+        self.scroll_view(self.scrollback.len() - top - self.view_offset)
 
     /** Scrolls the view `n` lines back (negative: forward), within what the scrollback holds. */
     scroll_view(*self, n: int)
@@ -495,6 +511,7 @@ impl Terminal
             self.grid = self.reflow(self.grid, self.x, self.y, rows, cols)
             self.other = fit_rows(self.other, rows, cols)
 
+        self.renumbered += 1
         self.rows = rows
         self.cols = cols
         self.top = 0

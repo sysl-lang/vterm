@@ -1,0 +1,315 @@
+module sh.sysl.vterm
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.time.{monotonic, millis}
+
+// The search: what it finds, where it says it is, and how much one step reads.
+
+private shown(rows: int, cols: int, input: string, back: int = 1000) -> Terminal
+    var t = terminal(rows, cols, back)
+
+    t.feed_str(input)
+    t
+
+// Every range as `line:col-line:col`, oldest first.
+private spelled(ranges: Buf[TextRange]) -> string
+    var out = ""
+
+    for r in ranges
+        out = out + s"${r.from_line}:${r.from_col}-${r.to_line}:${r.to_col} "
+
+    out.trim()
+
+// All of them, however many steps it takes.
+private all(t: *Terminal, needle: string, ignore_case: bool = false, rows: int = 2000) -> string
+    var q = search(needle, ignore_case)
+
+    while q.step(t, rows)
+        ()
+
+    spelled(q.ranges(t))
+
+@test
+a_match_is_found_in_scrollback_and_screen_oldest_first()
+    var t = shown(2, 10, "xab\r\n..\r\n  abab\r\nq\r\nab")
+
+    assert_eq(t.scrollback_len(), 3)
+    assert_eq(all(&t, "ab"), "0:1-0:3 2:2-2:4 2:4-2:6 4:0-4:2")
+
+@test
+matches_that_overlap_are_each_found_and_nothing_is_no_match()
+    var t = shown(2, 10, "aaaa")
+
+    assert_eq(all(&t, "aa"), "0:0-0:2 0:1-0:3 0:2-0:4")
+    assert_eq(all(&t, ""), "")
+    assert_eq(all(&t, "b"), "")
+    assert_eq(all(&t, "aaaaa"), "")
+
+@test
+case_is_ignored_when_asked()
+    var t = shown(2, 20, "Error ERROR Ärger")
+
+    assert_eq(all(&t, "error"), "")
+    assert_eq(all(&t, "error", true), "0:0-0:5 0:6-0:11")
+    assert_eq(all(&t, "ERRor", true), "0:0-0:5 0:6-0:11")
+    assert_eq(all(&t, "ERROR"), "0:6-0:11")
+    assert_eq(all(&t, "äRGER", true), "0:12-0:17")
+
+@test
+a_match_crosses_wraps_and_is_found_however_the_steps_cut_it()
+    // One logical line over three rows, in the scrollback, and two lines that only look like one.
+    var t = shown(2, 4, "abcdefghij\r\nwxyz\r\nwxyz\r\n\r\n")
+
+    for rows in [1, 2, 3, 100]
+        assert_eq(all(&t, "cdefghi", false, rows), "0:2-2:1")
+        assert_eq(all(&t, "d", false, rows), "0:3-0:4")
+        assert_eq(all(&t, "de", false, rows), "0:3-1:1")
+        assert_eq(all(&t, "yzwx", false, rows), "")
+        assert_eq(all(&t, "abcdefghij", false, rows), "0:0-2:2")
+
+@test
+a_match_from_the_scrollback_onto_the_screen_is_found_and_follows_an_edit()
+    var t = shown(2, 4, "abcdefghij")
+
+    assert_eq(t.scrollback_len(), 1)
+
+    var q = search("cdef")
+
+    assert(!q.step(&t))
+    assert_eq(spelled(q.ranges(&t)), "0:2-1:2")
+
+    // The program writes over the screen's part of it: the match goes, and another comes.
+    t.feed_str("\x1b[1;1Hzz")
+    q.step(&t)
+    assert_eq(spelled(q.ranges(&t)), "")
+    t.feed_str("\x1b[1;1Hef")
+    q.step(&t)
+    assert_eq(spelled(q.ranges(&t)), "0:2-1:2")
+
+@test
+wide_and_combined_characters_are_whole_cells()
+    var t = shown(2, 10, "a中中e\u{301}x")
+
+    assert_eq(all(&t, "中"), "0:1-0:3 0:3-0:5")
+    assert_eq(all(&t, "a中"), "0:0-0:3")
+    assert_eq(all(&t, "中e\u{301}x"), "0:3-0:7")
+    assert_eq(all(&t, "e\u{301}"), "0:5-0:6")
+
+    // A wide character with no room wraps, and the column it left is not text.
+    var w = shown(3, 4, "abc中d")
+
+    assert_eq(all(&w, "c中d"), "0:2-1:3")
+
+@test
+blanks_between_written_cells_are_spaces_and_those_after_are_not()
+    var t = shown(2, 12, "a\x1b[5Gb")
+
+    assert_eq(all(&t, "a   b"), "0:0-0:5")
+    assert_eq(all(&t, "b "), "")
+
+@test
+a_step_reads_no_more_than_it_is_asked_and_goes_from_the_newest_back()
+    var t = terminal(2, 10, 1000)
+
+    for i in 0..<100
+        t.feed_str(s"hit ${i}\r\n")
+
+    var q = search("hit")
+
+    assert(q.step(&t, 10))
+    // The screen's one and ten rows before it.
+    assert_eq(q.count(), 11)
+    assert_eq(q.ranges(&t)[0].from_line, 89)
+    assert(q.step(&t, 10))
+    assert_eq(q.count(), 21)
+
+    var steps = 2
+
+    while q.step(&t, 10)
+        steps += 1
+
+    assert_eq(q.count(), 100)
+    assert_eq(steps, 9)
+
+@test
+what_arrives_between_steps_is_found_and_old_matches_keep_their_text()
+    var t = terminal(2, 10, 20)
+
+    for i in 0..<30
+        t.feed_str(s"n${i}\r\n")
+
+    var q = search("n2")
+
+    while q.step(&t, 3)
+        ()
+
+    // Lines 9 to 29 are kept: n20 to n29 among them.
+    assert_eq(q.count(), 10)
+    assert_eq(q.ranges(&t)[0].from_line, 11)
+
+    // Ten more lines push ten out, and one of them matches.
+    for i in 0..<9
+        t.feed_str(s"m${i}\r\n")
+
+    t.feed_str("n2new\r\n")
+
+    while q.step(&t, 3)
+        ()
+
+    val got = q.ranges(&t)
+
+    assert_eq(got.len(), 11)
+
+    for r in got
+        assert(t.row_text(t.line(r.from_line)).starts_with("n2"))
+
+    assert_eq(t.row_text(t.line(got[10].from_line)), "n2new")
+
+    // All of it gone: more lines than are kept, the search carrying on through them.
+    for i in 0..<60
+        t.feed_str(s"z${i}\r\n")
+
+    assert_eq(spelled(q.ranges(&t)).contains(":-"), false)
+
+    for r in q.ranges(&t)
+        assert(t.row_text(t.line(r.from_line)).starts_with("n2"))
+
+    while q.step(&t, 3)
+        ()
+
+    assert_eq(q.count(), 0)
+    t.feed_str("n2\r\n")
+
+    while q.step(&t, 3)
+        ()
+
+    assert_eq(q.count(), 1)
+
+@test
+without_a_scrollback_the_screen_is_still_searched_as_it_moves()
+    var t = terminal(2, 10, 0)
+    var q = search("k")
+
+    t.feed_str("k1\r\nk2")
+    q.step(&t)
+    assert_eq(spelled(q.ranges(&t)), "0:0-0:1 1:0-1:1")
+    t.feed_str("\r\nz")
+    q.step(&t)
+    assert_eq(spelled(q.ranges(&t)), "0:0-0:1")
+
+@test
+the_alternate_screen_is_searched_alone_and_a_new_size_starts_again()
+    var t = shown(2, 10, "old\r\nb\r\nc")
+    var q = search("old")
+
+    q.step(&t)
+    assert_eq(q.count(), 1)
+    t.feed_str("\x1b[?1049h\x1b[Hold alt")
+
+    assert_eq(q.ranges(&t).len(), 0)
+    q.step(&t)
+    assert_eq(spelled(q.ranges(&t)), "1:0-1:3")
+    t.feed_str("\x1b[?1049l")
+    q.step(&t)
+    assert_eq(spelled(q.ranges(&t)), "0:0-0:3")
+
+    t.resize(2, 2)
+    assert_eq(q.ranges(&t).len(), 0)
+
+    while q.step(&t)
+        ()
+
+    assert_eq(spelled(q.ranges(&t)), "0:0-1:1")
+
+    // A reset, and the scrollback erased, leave nothing of what was there.
+    t.feed_str("\x1bc")
+    assert_eq(q.ranges(&t).len(), 0)
+    q.step(&t)
+    assert_eq(q.count(), 0)
+
+    var e = shown(2, 10, "old\r\nold\r\nold")
+    var r = search("old")
+
+    r.step(&e)
+    e.feed_str("\x1b[3J")
+    assert_eq(spelled(r.ranges(&e)), "0:0-0:3 1:0-1:3")
+
+@test
+show_line_puts_a_line_in_the_middle_of_the_view()
+    var t = terminal(5, 10, 100)
+
+    for i in 0..<50
+        t.feed_str(s"${i}\r\n")
+
+    t.show_line(20)
+    assert_eq(t.view_line(2), 20)
+    t.show_line(0)
+    assert_eq(t.view_line(0), 0)
+    t.show_line(49)
+    assert_eq(t.view_offset, 0)
+
+// One logical line of many rows costs a step no more than as many short ones.
+@test
+a_logical_line_longer_than_the_step_is_read_a_step_at_a_time()
+    var t = terminal(2, 10, 5000)
+    val text: Buf[u8] = buf()
+
+    for i in 0..<20000
+        text.push(if i % 1000 == 999 then u8('x') else u8('-'))
+
+    t.feed(text.view())
+
+    var q = search("x-")
+    var steps = 1
+
+    while q.step(&t, 100)
+        steps += 1
+
+    assert_eq(q.count(), 19)
+    assert_eq(steps, 20)
+
+@test
+a_hundred_thousand_lines_are_searched_in_bounded_steps()
+    var t = terminal(40, 80, 100000)
+
+    for i in 0..<100040
+        t.feed_str(s"line ${i}: the quick brown fox jumps over the lazy dog and runs on and on\r\n")
+
+    var q = search("Lazy Dog", true)
+    var steps = 0
+    var worst = millis(0)
+    val began = monotonic()
+    var more = true
+    var slow = 0
+    var worst_at = 0
+
+    while more
+        val at = monotonic()
+
+        more = q.step(&t)
+        steps += 1
+
+        val took = monotonic() - at
+
+        if took > millis(10) then slow += 1
+
+        if took > worst
+            worst = took
+            worst_at = steps
+
+    val whole = monotonic() - began
+    val again = monotonic()
+
+    q.step(&t)
+
+    val idle = monotonic() - again
+    val listed = monotonic()
+    val n = q.ranges(&t).len()
+
+    print(s"search: ${steps} steps, ${whole} in all, worst ${worst} (step ${worst_at}; ${slow} over 10ms), settled ${idle}, listing ${monotonic() - listed}")
+    assert_eq(n, 100039)
+    assert_eq(steps, 50)
+    // The count of steps is what bounds a step's work; the time is only a guard against a step that
+    // reads everything, with room for a loaded machine.
+    assert(worst < millis(500), s"a step took ${worst}")

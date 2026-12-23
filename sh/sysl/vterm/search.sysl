@@ -1,0 +1,280 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+import sysl.unicode.simple_fold
+
+// Finding text in the scrollback and on the screen, a bounded piece at a time.
+//
+// The search goes from the screen back towards the oldest line, `step` by `step`, so a long
+// scrollback costs no one frame more than a short one. Each step also reads what the program has
+// written since the last: rows that have entered the scrollback are read once, and the screen, which
+// can change under a program's hand, is read again every time.
+//
+// A match belongs to the row it starts on, and reading a row reads on into the rows it wraps onto as
+// far as the needle is long. So the work of a step does not depend on how long a logical line is.
+
+/** A stretch of text: from the cell at column `from_col` of line `from_line` up to, and not
+ * including, column `to_col` of line `to_line`. Lines are numbered as `Terminal.line` numbers them,
+ * so a range that crosses a wrap has `to_line` after `from_line`.
+ */
+struct TextRange derives Eq
+    from_line: int
+    from_col: int
+    to_line: int
+    to_col: int
+
+// A match, held by line id (`Terminal.lines_dropped` plus the line), which stays the line's while the
+// scrollback drops older ones.
+private[vterm] struct Hit
+    from: u64
+    from_col: int
+    to: u64
+    to_col: int
+
+/** A search in progress; `search` makes one. */
+struct Search
+    // The needle's code points, folded when case is ignored.
+    private[vterm] needle: Buf[u32]
+    private[vterm] ignore_case: bool
+
+    // What was found going back from where the search began, newest first, and what was found from
+    // there on, oldest first. `skip` of the latter have left the scrollback.
+    private[vterm] older: Buf[Hit]
+    private[vterm] newer: Buf[Hit]
+    private[vterm] skip: usize
+
+    // Lines `low` up to `high` have been read and will not change; `high` on is read again.
+    private[vterm] started: bool
+    private[vterm] low: u64
+    private[vterm] high: u64
+
+    // What the line ids mean: they are read afresh when either changes.
+    private[vterm] numbering: u64
+    private[vterm] on_alt: bool
+end Search
+
+/** A search for `needle`, every place it starts, matches that overlap included. With `ignore_case`,
+ * letters are compared by Unicode simple case folding.
+ */
+search(needle: string, ignore_case: bool = false) -> Search
+    val cps: Buf[u32] = buf()
+
+    for ch in needle.chars
+        cps.push(if ignore_case then u32(simple_fold(ch)) else u32(ch))
+
+    Search(cps, ignore_case, buf(), buf(), 0, false, 0, 0, 0, false)
+end search
+
+impl Search
+    /** Looks further, reading about `rows` rows of the scrollback besides the screen. True while
+     * there is more to read; once false, calling again reads only what may have changed. On the
+     * alternate screen only that screen is searched. A change of size, a reset or the other screen
+     * starts the search again.
+     */
+    step(*self, t: *Terminal, rows: int = 2000) -> bool
+        if self.needle.len() == 0 then return false
+
+        if self.started && (self.numbering != t.numbering() || self.on_alt != t.on_alt)
+            self.started = false
+
+        val dropped = t.lines_dropped()
+        val floor = dropped + u64(if t.on_alt then t.scrollback_len() else 0)
+        val end = dropped + u64(t.line_count())
+
+        // The first line that could still change: the screen, and the rows before it that a match
+        // reaching onto the screen could start on.
+        var settled = dropped + u64(t.scrollback_len())
+        var reach = 0
+
+        while settled > floor && reach < int(self.needle.len()) && t.continues(int(settled - dropped) - 1)
+            settled -= 1
+            reach += t.cols
+
+        if !self.started
+            self.older.clear()
+            self.newer.clear()
+            self.skip = 0
+            self.started = true
+            self.numbering = t.numbering()
+            self.on_alt = t.on_alt
+            self.low = settled
+            self.high = settled
+
+        self.forget(floor)
+
+        if self.low < floor then self.low = floor
+        if self.high < floor then self.high = floor
+
+        // Forward: what has arrived, and the screen.
+        while self.newer.len() > self.skip && self.newer[self.newer.len() - 1].from >= self.high
+            self.newer.pop()
+
+        var budget = if rows < 1 then 1 else rows
+        val screenful = t.rows + reach / t.cols
+        val ahead = int(end - self.high)
+        val take = if ahead <= budget + screenful then ahead else budget
+
+        self.read(t, self.high, self.high + u64(take), self.newer)
+
+        val behind = take < ahead
+        val read_to = self.high + u64(take)
+
+        self.high = if read_to < settled then read_to else settled
+
+        if take > screenful then budget -= take - screenful
+
+        // Backward, with what is left.
+        if self.low > floor && budget > 0
+            val from = if self.low - floor > u64(budget) then self.low - u64(budget) else floor
+            val found: Buf[Hit] = buf()
+
+            self.read(t, from, self.low, found)
+
+            var i = found.len()
+
+            while i > 0
+                i -= 1
+                self.older.push(found[i])
+
+            self.low = from
+
+        behind || self.low > floor
+    end step
+
+    /** How many matches the steps so far have found. */
+    count(self) -> int = int(self.older.len() + self.newer.len() - self.skip)
+
+    /** The matches found so far that are still kept, oldest first, in `t`'s line numbers as they are
+     * now. None once the lines have been renumbered, until the next `step`.
+     */
+    ranges(self, t: *Terminal) -> Buf[TextRange]
+        val out: Buf[TextRange] = buf()
+
+        if !self.started || self.numbering != t.numbering() || self.on_alt != t.on_alt then return out
+
+        val dropped = t.lines_dropped()
+
+        var i = self.older.len()
+
+        while i > 0
+            i -= 1
+            add(out, self.older[i], dropped)
+
+        for k in self.skip..<self.newer.len()
+            add(out, self.newer[k], dropped)
+
+        out
+    end ranges
+
+    // Lets go of matches on lines the terminal no longer keeps.
+    private forget(*self, floor: u64)
+        while self.older.len() > 0 && self.older[self.older.len() - 1].from < floor
+            self.older.pop()
+
+        while self.skip < self.newer.len() && self.newer[self.skip].from < floor
+            self.skip += 1
+
+        if self.skip > 0 && self.skip * 2 >= self.newer.len()
+            val kept: Buf[Hit] = buf()
+
+            for k in self.skip..<self.newer.len()
+                kept.push(self.newer[k])
+
+            self.newer = kept
+            self.skip = 0
+    end forget
+
+    // The matches starting on the lines `from` up to `to` (ids), in order, onto `out`.
+    private read(self, t: *Terminal, from: u64, to: u64, out: Buf[Hit])
+        val dropped = t.lines_dropped()
+        val last = int(to - dropped)
+        val m = self.needle.len()
+        var text = Text(buf(), buf(), buf(), buf())
+        var a = int(from - dropped)
+
+        while a < last
+            text.clear()
+
+            var l = a
+
+            text.take(t, l, self.ignore_case)
+
+            while l + 1 < last && t.continues(l)
+                l += 1
+                text.take(t, l, self.ignore_case)
+
+            val own = text.cps.len()
+            val next = l + 1
+
+            // On into the wrap, as far as a match starting above could reach.
+            while text.cps.len() - own + 1 < m && t.continues(l)
+                l += 1
+                text.take(t, l, self.ignore_case)
+
+            val first = self.needle[0]
+
+            for i in 0..<own
+                if text.cps[i] != first || i + m > text.cps.len() then continue
+
+                var k = 1usize
+
+                while k < m && text.cps[i + k] == self.needle[k]
+                    k += 1
+
+                if k == m
+                    val e = i + m - 1
+
+                    out.push(Hit(dropped + u64(text.lines[i]), text.cols[i], dropped + u64(text.lines[e]),
+                                 text.ends[e]))
+
+            a = next
+        end while
+    end read
+end Search
+
+private add(out: Buf[TextRange], h: Hit, dropped: u64)
+    if h.from >= dropped
+        out.push(TextRange(int(h.from - dropped), h.from_col, int(h.to - dropped), h.to_col))
+
+// The characters of some rows, each with its line, its cell's column and the column past the cell.
+private struct Text
+    cps: Buf[u32]
+    lines: Buf[int]
+    cols: Buf[int]
+    ends: Buf[int]
+
+    clear(*self)
+        self.cps.clear()
+        self.lines.clear()
+        self.cols.clear()
+        self.ends.clear()
+
+    // Line `l`'s characters, up to the last one written; a blank before it reads as a space.
+    take(*self, t: *Terminal, l: int, fold: bool)
+        val cells = t.line(l).cells
+        var n = cells.len()
+
+        while n > 0 && cells[n - 1].cp == 0
+            n -= 1
+
+        for x in 0..<n
+            val c = cells[x]
+
+            if c.width == 0 then continue
+
+            val col = int(x)
+            val past = col + int(c.width)
+
+            self.put(if c.cp == 0 then 0x20 else c.cp, l, col, past, fold)
+
+            if c.extra > 0
+                for mark in t.marks[usize(c.extra - 1)]
+                    self.put(mark, l, col, past, fold)
+    end take
+
+    put(*self, cp: u32, line: int, col: int, past: int, fold: bool)
+        self.cps.push(if fold then u32(simple_fold(char(cp))) else cp)
+        self.lines.push(line)
+        self.cols.push(col)
+        self.ends.push(past)
+end Text

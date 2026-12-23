@@ -52,6 +52,7 @@ on it leaves the core usable by a program with no operating system.
 | `terminal.sysl` | `Terminal`: feeding, printing, the grid operations, the two screens, resize and reflow |
 | `dispatch.sysl` | the control functions applied to the screen (C0, ESC, CSI, OSC, SGR, modes, replies) |
 | `links.sysl` | OSC 8 link table and plain-URL detection across wrapped rows |
+| `search.sysl` | finding text in the scrollback and screen, a bounded step at a time |
 | `input.sysl` | key, mouse and paste encoding by the current modes |
 | `pty/pty.sysl` | the hosted layer: a shell on a pseudo-terminal (see *The hosted PTY*) |
 
@@ -180,6 +181,32 @@ row it covers, all with the same `id` (so a hover underlines every piece). OSC 8
 detected ones where they overlap. Detection is computed on demand for the rows asked, never on every
 byte, so streaming output pays nothing.
 
+## Search
+
+`search(needle, ignore_case)` answers a `Search`; `step(t, rows)` reads further and says whether
+there is more; `ranges(t)` is what has been found, oldest first, as
+`TextRange { from_line, from_col, to_line, to_col }` in `Terminal.line`'s numbering, the end column
+excluded.
+
+- **Newest first.** The first step reads the screen and the newest `rows` of scrollback, and each
+  step after it goes further back, so what is wanted first is found first.
+- **Bounded by rows, not logical lines.** A match belongs to the row it starts on; reading a row
+  reads on into its wrapped continuation only as far as the needle is long. A step costs the same
+  on a line that wraps over ten thousand rows as on short ones. At 80 columns a step of 2000 rows
+  takes a few milliseconds, and 100,000 lines take 50 steps and about 0.2 s in all.
+- **It keeps up with output.** Each step first reads what has arrived; rows in the scrollback are
+  read once, and the screen, which the program can rewrite, every time.
+- **Matches are held by line id**, `lines_dropped() + line`, which stays a line's while a full
+  scrollback drops older ones; a match whose line is gone is let go. `numbering()` changes on a new
+  size or a reset, and then, or when the other screen comes up, the search starts again.
+- **Every place the needle starts** is a match, overlapping ones included, so that what is found
+  does not depend on where one step stopped and the next began.
+- **Ignoring case** compares by Unicode simple case folding, one character to one. There is no
+  normalisation: a precomposed letter and the same letter with a combining mark differ.
+
+On the alternate screen only that screen is searched: the scrollback is not its own.
+`Terminal.show_line(a)` scrolls the view to a match.
+
 ## Input encoding
 
 - **Keys**: `encode_key(key, mods) -> Buf[u8]` by xterm's rules -- printable with Alt prefixes ESC;
@@ -188,8 +215,20 @@ byte, so streaming output pays nothing.
   `SS3 P..S`, F5–F12 `CSI 15~ … 24~`; Backspace is DEL (0x7F).
 - **Mouse**: `encode_mouse(event)` honours the tracking mode (press only, button-event, any-event)
   and the encoding (X10 default with its 223 limit, SGR `CSI < b;x;y M/m`).
-- **Paste**: `encode_paste(text)` wraps in `CSI 200~ … CSI 201~` when bracketed paste is on, and
-  strips any ESC from the text so a paste cannot end the bracket early.
+- **Paste**: `encode_paste(text)` sends `paste_text(text)`, wrapped in `CSI 200~ … CSI 201~` when
+  bracketed paste is on. In both cases:
+  - every line end (LF, CR LF, CR) is **one CR**, what the Return key sends. xterm turns LF into CR;
+    a CR LF, which it would send as two, is one here, so a paste from a DOS file does not press
+    Return twice a line.
+  - **every other control is dropped** but Tab: C0, DEL and C1. So no ESC or CSI reaches the
+    program, the end marker cannot be formed, and no `^C`, `^D`, `^U` or `^Z` acts on the terminal
+    or the line editor. xterm's `disallowedPasteControls` does the same for BS, DEL, ENQ, EOT, ESC,
+    NUL and the tty's special characters, putting a space in each one's place; dropping covers all
+    of them, whatever the tty is set to.
+  - bytes that are not UTF-8 become U+FFFD.
+
+  Without bracketed paste a CR in the text runs what is before it. Asking first is the host's to do,
+  counting the CRs in `paste_text`.
 - **Focus**: `CSI I` / `CSI O` when 1004 is on.
 
 ## The hosted PTY

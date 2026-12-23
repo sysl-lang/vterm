@@ -39,6 +39,10 @@ struct Scrollback
     rows: Buf[Row]
     head: usize
     cap: usize
+    /** How many rows have left from the old end, ever: a row's line number plus this stays its own
+     * while older ones are dropped.
+     */
+    dropped: u64
 
 impl Scrollback
     len(self) -> int = int(self.rows.len())
@@ -47,13 +51,16 @@ impl Scrollback
     at(self, i: int) -> Row = self.rows[(self.head + usize(i)) % self.rows.len()]
 
     push(*self, r: Row)
-        if self.cap == 0 then return
+        if self.cap == 0
+            self.dropped += 1
+            return
 
         if self.rows.len() < self.cap
             self.rows.push(r)
         else
             self.rows[self.head] = r
             self.head = (self.head + 1) % self.cap
+            self.dropped += 1
 
     /** The newest row marked as continuing onto what follows it, or not; none kept, nothing done. */
     set_newest_wrapped(*self, wrapped: bool)
@@ -87,6 +94,7 @@ impl Scrollback
     end pop_newest
 
     clear(*self)
+        self.dropped += u64(self.rows.len())
         self.rows.clear()
         self.head = 0
 

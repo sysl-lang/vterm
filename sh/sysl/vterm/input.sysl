@@ -1,6 +1,7 @@
 module sh.sysl.vterm
 
 import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8_lossy, from_utf8_unchecked}
 
 // What a key, a click or a paste sends to the program, by xterm's rules and the modes the program
 // set (xterm control sequences: "PC-Style Function Keys", "Mouse Tracking", "Bracketed Paste").
@@ -124,16 +125,16 @@ impl Terminal
 
         out.push(f)
 
-    /** A paste as the program should receive it: bracketed when it asked (2004), with any ESC in the
-     * text removed so the paste cannot end its own bracket.
+    /** A paste as the program should receive it: `paste_text(text)`, bracketed when the program
+     * asked (2004). Nothing in the text can end the bracket or act as a key other than Tab and
+     * Return.
      */
     encode_paste(self, text: string) -> Buf[u8]
         val out: Buf[u8] = buf()
 
         if self.modes.bracketed_paste then out.extend("\x1b[200~".bytes)
 
-        for b in text.bytes
-            if !self.modes.bracketed_paste || b != 0x1B then out.push(b)
+        out.extend(paste_text(text).bytes)
 
         if self.modes.bracketed_paste then out.extend("\x1b[201~".bytes)
 
@@ -214,6 +215,33 @@ impl Terminal
 
         out
     end encode_mouse
+
+/** `text` as the keys that would have typed it, which is what a paste sends. Every line end -- LF,
+ * CR LF or CR -- is one carriage return, as the Return key is; Tab stays; every other C0 control,
+ * DEL and every C1 control is dropped, ESC and CSI (U+009B) among them, so no end-of-bracket marker
+ * can be formed. Bytes that are not UTF-8 become U+FFFD.
+ *
+ * A host that wants to ask before a paste that would run commands counts the carriage returns here.
+ */
+paste_text(text: string) -> string
+    val out: Buf[u8] = buf()
+    var after_return = false
+
+    for ch in from_utf8_lossy(text.bytes).chars
+        val c = u32(ch)
+        val was_return = after_return
+
+        after_return = c == 0x0D
+
+        if c == 0x0A && was_return then continue
+
+        if c == 0x0A || c == 0x0D
+            out.push(0x0D)
+        else if c == 0x09 || c >= 0x20 && c < 0x7F || c >= 0xA0
+            encode_utf8(c, out)
+
+    from_utf8_unchecked(out.view())
+end paste_text
 
 private tilde(out: Buf[u8], n: int, m: int)
     out.extend("\x1b[".bytes)

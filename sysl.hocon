@@ -1,19 +1,19 @@
 // A terminal emulator core for sysl: an xterm parser, a screen with scrollback and reflow, link
-// detection (OSC 8 and plain URLs, wrapped ones included) and key, mouse and paste encoding.
+// detection (OSC 8 and plain URLs, wrapped ones included), search and key, mouse and paste encoding.
 //
 // The parser and the screen are pure -- fed bytes, answering cells -- so a view drives them from any
 // event loop, and every behaviour is tested by feeding bytes and reading the grid. See
 // `docs/design.md`.
 //
 //     dependencies {
-//       vterm { git = "github.com/sysl-lang/vterm", version = "0.1.1" }
+//       vterm { git = "github.com/sysl-lang/vterm", version = "0.1.2" }
 //     }
 //
 // The module a program imports is `sh.sysl.vterm`, and `sh.sysl.vterm.pty` for a shell to host in it.
 
 package {
   name    = "vterm"
-  version = "0.1.1"
+  version = "0.1.2"
 
   // The first release whose library opens a pseudo-terminal and starts a program on one.
   sysl = "0.23.0"

@@ -898,9 +898,46 @@ characters_with_ctrl_and_alt()
 paste_is_bracketed_only_when_asked_and_cannot_escape()
     var t = terminal(2, 4)
 
-    assert_eq(text_of(t.encode_paste("a\x1b[201~b")), "a\x1b[201~b")
+    assert_eq(text_of(t.encode_paste("a\x1b[201~b")), "a[201~b")
     t.feed_str("\x1b[?2004h")
     assert_eq(text_of(t.encode_paste("a\x1b[201~b")), "\x1b[200~a[201~b\x1b[201~")
+
+@test
+a_paste_ends_its_lines_as_the_return_key_does()
+    var t = terminal(2, 4)
+
+    for bracketed in [false, true]
+        t.feed_str(if bracketed then "\x1b[?2004h" else "\x1b[?2004l")
+
+        // LF, CR LF and a lone CR are each one Return; LF CR is two, and so is CR CR LF.
+        val got = text_of(t.encode_paste("a\nb\r\nc\rd\n\re\r\r\nf\n"))
+        val body = "a\rb\rc\rd\r\re\r\rf\r"
+
+        assert_eq(got, if bracketed then "\x1b[200~" + body + "\x1b[201~" else body)
+
+@test
+a_paste_holds_no_control_but_tab_and_return()
+    var t = terminal(2, 4)
+
+    // Every C0 control but TAB, LF and CR, then DEL, then C1's two ends and CSI.
+    var hostile = "a"
+
+    for c in 0..<32
+        if c != 9 && c != 10 && c != 13 then hostile = hostile + s"${char(u32(c))}"
+
+    hostile = hostile + "\x7f\u{80}\u{9b}201~\u{9f}\tz é\u{a0}中"
+
+    assert_eq(text_of(t.encode_paste(hostile)), "a201~\tz é\u{a0}中")
+    t.feed_str("\x1b[?2004h")
+    assert_eq(text_of(t.encode_paste(hostile)), "\x1b[200~a201~\tz é\u{a0}中\x1b[201~")
+
+    // Nothing to send is nothing but the brackets.
+    assert_eq(text_of(t.encode_paste("")), "\x1b[200~\x1b[201~")
+    assert_eq(text_of(t.encode_paste("\x1b\x03")), "\x1b[200~\x1b[201~")
+
+@test
+paste_text_is_what_a_paste_sends_without_the_brackets()
+    assert_eq(paste_text("ls\r\nrm\x1b x\x03\ty\n"), "ls\rrm x\ty\r")
 
 @test
 mouse_reports_follow_the_mode_and_encoding()

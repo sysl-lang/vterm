@@ -137,6 +137,7 @@ impl Terminal
         self.grid = screen_rows(self.rows, self.cols)
         self.other = screen_rows(self.rows, self.cols)
         self.scrollback.clear()
+        self.renumbered += 1
         self.soft_reset()
         self.saved = fresh_saved()
         self.saved_other = fresh_saved()
