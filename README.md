@@ -10,7 +10,7 @@ shell on a pseudo-terminal and connects the two. It is the core of the terminal 
 
 ```
 dependencies {
-  vterm { git = "github.com/sysl-lang/vterm", version = "0.1.2" }
+  vterm { git = "github.com/sysl-lang/vterm", version = "0.1.3" }
 }
 ```
 
@@ -57,6 +57,21 @@ while q.step(&t)                          // about 2000 rows a call; one call a 
 for r in q.ranges(&t)                     // oldest first, in the lines' numbers as they are now
     println(t.row_text(t.line(r.from_line)))
 ```
+
+Drawing a line, an emoji sequence or a flag as one character whichever way the program counts it:
+
+```sysl
+var x = 0
+
+while x < t.cols
+    val c = t.cluster_at(t.view_line(0), x)   // its column, its width, its text
+
+    // draw `c.text` over `c.width` columns, with the pen of the cell at `c.col`
+    x += c.width
+```
+
+A program that measures by grapheme cluster asks for mode 2027 (`CSI ? 2027 h`); without it the cursor
+moves as `wcwidth` says, which is what a shell expects.
 
 The design -- the parser's state machine, the cell model, scrollback, wide and combining characters,
 the reflow policy, the link API and the PTY layer -- is in [docs/design.md](docs/design.md).

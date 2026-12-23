@@ -1,0 +1,195 @@
+module sh.sysl.vterm
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+import sysl.unicode.graphemes_of
+
+// Grapheme clusters: what a reader sees as one character and a program may have written as many --
+// a letter and its accents, a flag's two regional indicators, emoji joined by U+200D.
+//
+// Under mode 2027 a cluster is one cell (or a wide pair) holding all of it. Without the mode each
+// code point has the cells `wcwidth` gives it, because the program at the other end counts that way,
+// and a character that goes on from the one before it is only marked (`Cell.joined`). `cluster_at`
+// answers what to draw in either case.
+
+/** The most code points kept in one cluster. The longest emoji in use has ten; the limit is for text
+ * made to pile marks without end, whose further marks are dropped.
+ */
+const max_cluster: usize = 32
+
+/** One character as a reader sees it: the column it starts at, the columns it takes, and its text
+ * ("" for a blank). It is drawn with the first cell's pen.
+ */
+struct Cluster derives Eq
+    col: int
+    width: int
+    text: string
+
+impl Terminal
+    /** The character over column `x` of line `a` (as `line` numbers them). A view draws a row by
+     * asking for column 0, then for the column past each answer.
+     *
+     * A sequence written without mode 2027 takes the columns the program counted for it, which may
+     * be more than its picture needs: four for U+1F469 U+200D U+1F680.
+     */
+    cluster_at(self, a: int, x: int) -> Cluster
+        val cells = self.line(a).cells
+        var first = lead(cells, x)
+
+        while first > 0 && cells[usize(first)].joined
+            first = lead(cells, first - 1)
+
+        loop
+            val text: Buf[u8] = buf()
+            var end_at = first + span(cells[usize(first)])
+
+            self.push_text(cells[usize(first)], text)
+
+            if text.len() > 0
+                while end_at < int(cells.len()) && cells[usize(end_at)].joined
+                    val before = text.len()
+
+                    self.push_text(cells[usize(end_at)], text)
+
+                    // What it was joined to may have been written over since.
+                    if !one_cluster(text.view())
+                        text.truncate(before)
+                        break
+
+                    end_at += span(cells[usize(end_at)])
+
+            if x < end_at then return Cluster(first, end_at - first, from_utf8_unchecked(text.view()))
+
+            first = end_at
+        end loop
+    end cluster_at
+
+    // A cell's code points as UTF-8, onto `out`.
+    private[vterm] push_text(self, c: Cell, out: Buf[u8])
+        if c.cp == 0 then return
+
+        encode_utf8(c.cp, out)
+
+        if c.extra > 0
+            for m in self.marks[usize(c.extra - 1)]
+                encode_utf8(m, out)
+    end push_text
+
+    // Whether `c`, about to be printed, goes on from the character printed just before it: no
+    // boundary between them by Unicode's rules (UAX #29), and nothing but a pen change since.
+    private[vterm] extends(*self, c: u32) -> bool
+        if self.tail < 0 then return false
+
+        val cells = self.grid[usize(self.y)].cells
+        val at = usize(self.tail)
+        val cp = cells[at].cp
+        val bare = cells[at].extra == 0
+
+        if cp == 0 || bare && inert(cp) && inert(c) then return false
+
+        // Without the mode a flag's halves have a cell each, and `joined` is on the second.
+        if bare && is_regional(c) && is_regional(cp) then return !cells[at].joined
+
+        var first = self.tail
+
+        while first > 0 && cells[usize(first)].joined
+            first = lead(cells, first - 1)
+
+        self.scratch.clear()
+
+        var held: usize = 0
+
+        while first <= self.tail
+            val k = cells[usize(first)]
+
+            held += 1 + (if k.extra > 0 then self.marks[usize(k.extra - 1)].len() else 0)
+
+            if held >= max_cluster then return false
+
+            self.push_text(k, self.scratch)
+            first += span(k)
+
+        encode_utf8(c, self.scratch)
+        one_cluster(self.scratch.view())
+    end extends
+
+    // `m` added to what the cell at column `x` of the cursor's row holds, unless it is full.
+    private[vterm] attach(*self, x: int, m: u32)
+        val cells = self.grid[usize(self.y)].cells
+        val old = cells[usize(x)].extra
+
+        // One entry for every cell with the same marks, so the table grows with the different
+        // sequences written and not with how much is. The entry it had and the mark name the new one.
+        val key = (u64(old) << 32) | u64(m)
+
+        self.mark_ids.get(key) match
+            Some(id) ->
+                cells[usize(x)].extra = id
+                return
+            None -> ()
+
+        val all: Buf[u32] = buf()
+
+        if old > 0
+            if self.marks[usize(old - 1)].len() + 2 > max_cluster then return
+
+            for k in self.marks[usize(old - 1)]
+                all.push(k)
+
+        all.push(m)
+        self.marks.push(all)
+
+        val id = u32(self.marks.len())
+
+        self.mark_ids.put(key, id)
+        cells[usize(x)].extra = id
+    end attach
+
+    // The one-cell character just printed made two cells wide, as U+FE0F asks: over the cell after
+    // it, or on the next row when it is in the last column.
+    private[vterm] widen(*self, x: int)
+        if x + 1 < self.cols
+            if self.modes.insert then self.shift_right(self.y, x + 1, 1)
+
+            self.clear_wide(self.y, x + 1)
+
+            val cells = self.grid[usize(self.y)].cells
+
+            cells[usize(x)].width = 2
+            cells[usize(x + 1)] = spacer(cells[usize(x)].pen)
+            self.advance(x, 2)
+        else if self.modes.autowrap && self.cols >= 2
+            var c = self.cell(self.y, x)
+
+            c.width = 2
+            self.pad_end()
+            self.wrap_line()
+            self.put(c, 2)
+    end widen
+end Terminal
+
+/** The first cell of the character at column `x`: the one before it, for a wide one's spacer. */
+lead(cells: Buf[Cell], x: int) -> int = if x > 0 && cells[usize(x)].width == 0 then x - 1 else x
+
+private[vterm] spacer(pen: Pen) -> Cell = Cell(0, 0, 0, false, false, pen)
+
+private span(c: Cell) -> int = if c.width == 2 then 2 else 1
+
+private one_cluster(text: []const u8) -> bool
+    var g = graphemes_of(text)
+
+    g.next() match
+        Some(first) -> first.len == text.len
+        None -> false
+
+// Whether `cp` has a boundary on both sides of it among others of these, which most text is made of:
+// Latin, Greek, Cyrillic, punctuation, symbols, line drawing, CJK and Hangul syllables. None of them
+// is a mark, a joiner, a regional indicator, a conjoining jamo or a character that prepends.
+private inert(cp: u32) -> bool
+    if cp < 0x300 then return true
+    if cp < 0x2010 then return (cp >= 0x370 && cp <= 0x482) || (cp >= 0x48A && cp <= 0x52F)
+
+    cp <= 0x2027 || (cp >= 0x2030 && cp <= 0x205E) || (cp >= 0x2100 && cp <= 0x2BFF) ||
+        (cp >= 0x2E80 && cp <= 0x3029) || (cp >= 0x3041 && cp <= 0x3096) ||
+        (cp >= 0x30A0 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3)
+end inert

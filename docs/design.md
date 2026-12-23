@@ -46,7 +46,8 @@ on it leaves the core usable by a program with no operating system.
 |---|---|
 | `cell.sysl` | `Color`, the attribute flags, `Pen`, `Cell` |
 | `utf8.sysl` | a streaming UTF-8 decoder (bytes in any split, U+FFFD for every maximal bad subsequence) |
-| `width.sysl` | the display width of a code point: 0 (combining, zero-width), 1, or 2 (East Asian Wide/Fullwidth, emoji presentation), from range tables covering the major blocks (not yet generated from the full UCD files) |
+| `width.sysl` | the display width of a code point: 0 (combining, zero-width), 1, or 2 (East Asian Wide/Fullwidth, emoji presentation), from the standard library's tables, and what a cluster starting with it takes under mode 2027 |
+| `clusters.sysl` | grapheme clusters: joining them as they are printed, the table of marks, `cluster_at` |
 | `parser.sysl` | the state machine; one code point in, at most one `Action` out |
 | `screen.sysl` | `Row`, the scrollback ring, the saved cursor, the modes |
 | `terminal.sysl` | `Terminal`: feeding, printing, the grid operations, the two screens, resize and reflow |
@@ -89,7 +90,7 @@ rest are dropped, the dispatch still happens).
 ```
 enum Color: Default | Indexed(u8) | Rgb(u8, u8, u8)
 Pen { fg: Color, bg: Color, ul: Color, flags: u16, link: u32 }
-Cell { cp: u32, extra: u32, width: u8, pen: Pen }
+Cell { cp: u32, extra: u32, width: u8, padding: bool, joined: bool, pen: Pen }
 ```
 
 `flags` is one bit each for bold, dim, italic, underline, double underline, curly underline, blink,
@@ -98,12 +99,65 @@ inverse, hidden, strike, overline. `link` is 0 or an index into the OSC 8 link t
 **Wide characters** occupy two cells: the first holds the code point with `width 2`, the second is a
 *spacer* with `width 0` and `cp 0`. Writing over either half of a wide character blanks both halves.
 A wide character at the last column, when it does not fit, wraps first (with autowrap on) or is not
-drawn at all (autowrap off), as xterm does.
+drawn at all (autowrap off), as xterm does; marks written after one that was not drawn are dropped
+with it. Inserting (ICH, insert mode) at the first half moves the character whole; inserting between
+the halves, and deleting or erasing either half, takes the whole character.
 
-**Combining characters** (width 0) attach to the previous cell drawn. A cell keeps its base code
-point in `cp` and the index of its combining sequence in `extra` (0 = none); the screen holds the
-sequences in a side table of strings so a plain cell stays fixed-size. `cell_text(row, col)` answers
-the whole grapheme as a string.
+**Padding.** When a wide character wraps because one column was left, that column is a blank nobody
+wrote: its cell has `padding` set. `Terminal.padded(a)` says whether line `a` ends in one, which asks
+besides the flag that the line goes on and that a wide character still starts the next. Reflow drops
+it, a URL and a match run over it, and a copy should leave it out.
+
+**Combining characters** (width 0) attach to the character just printed or, when the cursor has moved
+since, to the one before the cursor. A cell keeps its base code point in `cp` and the index of its
+combining sequence in `extra` (0 = none); the terminal holds the sequences in a side table, one entry
+for each different sequence, so a plain cell stays fixed-size and the table does not grow with the
+output. `cell_text(cell)` answers all of it as a string. A cell holds at most 32 code points; marks
+past that are dropped.
+
+## Grapheme clusters
+
+Two regional indicators are one flag, and U+1F469 U+200D U+1F680 one astronaut. How many **columns**
+they take is an agreement with the program, which moves the cursor by its own count.
+
+**Mode 2027 is off until a program sets it, and then a code point takes what `wcwidth` answers** --
+four columns for the astronaut, two for a flag, one for U+2764 U+FE0F, two for a skin tone. zsh, bash,
+tmux and most programs count so; with a terminal that counts clusters, zsh's line editor puts its
+cursor, and what it erases, in the wrong column after the first such emoji. Terminals differ here.
+Ghostty and foot go by `wcwidth` when the mode is off, though Ghostty sets it at the start unless
+told `grapheme-width-method = legacy`, and documents the desync with shells that follows. kitty,
+iTerm2, WezTerm and Contour always cluster; WezTerm heeds U+FE0F's width only when set to Unicode 14,
+its default being 9 because most programs count that way. Terminal.app counts six columns for a
+joined emoji. The mode's specification leaves what happens without it undefined, so that programs
+that do not know of it are not changed. Hence the default: a wrong picture is a blemish, a
+wrong column spoils the line being typed.
+
+**So without the mode the cells are the program's and the drawing is the reader's.** Every code point
+of width 1 or 2 keeps its own cells, and a character with no cluster boundary before it, printed
+directly after the last (only SGR or an OSC between), has `joined` set.
+`cluster_at(line, col) -> Cluster { col, width, text }` puts such cells together: a view draws `text`
+once over `width` columns. Since each part still has its cells, a line editor that backs over the
+last part and erases it leaves the first, as it means to. A part written over ends the join.
+
+**With the mode** a cluster is one character in one cell, or a wide pair; `cell_text` is all of it.
+
+- Its width is the first code point's, 2 if it is a regional indicator, and 2 once U+FE0F is in it:
+  the same number as the standard library's `cluster_columns`. U+FE0E changes no width.
+- Only what is written consecutively joins. After any cursor movement a character is written over
+  the cell, as the specification says; a mark of width 0 has nowhere else to go and still joins.
+- U+FE0F arriving after a one-cell character widens it over the cell after it; in the last column it
+  goes to the next row and leaves padding, or stays one cell with autowrap off.
+- DECSTR and RIS turn it off.
+
+Boundaries are `sysl.unicode`'s (UAX #29). Text of Latin, Greek, Cyrillic, CJK and symbols is known
+to have none to look for and is not looked at.
+
+**DECRQM** (`CSI ? Ps $ p`, and `CSI Ps $ p` for the ANSI modes) is answered with DECRPM for every mode kept: 1 set,
+2 reset, 0 not known. 1048 has no state and is answered 0.
+
+**The widths** are the standard library's `char_columns`, made from the Unicode Character Database,
+with two exceptions that `wcwidth` makes: conjoining Hangul vowels and finals are 0, and the
+trigrams, hexagrams and counting rods, wide only since Unicode 16, are 1 without the mode.
 
 ## The screen
 
@@ -126,7 +180,7 @@ a narrower region. `view_offset` is how far the view is scrolled back; the core 
 keypad application (DECKPAM/DECKPNM), cursor visible (DECTCEM), reverse video (DECSCNM), bracketed
 paste (2004), focus reporting (1004), mouse tracking (9, 1000, 1002, 1003), mouse encoding (default,
 1005 UTF-8, 1006 SGR, 1015 urxvt), alternate screen (47, 1047, 1048, 1049), alternate scroll
-(1007), linefeed/newline (LNM).
+(1007), grapheme clusters (2027), linefeed/newline (LNM).
 
 **Alternate scroll** (1007) is off until a program sets it, which is the default of xterm's
 `alternateScroll` resource. The core only keeps it (`modes.alternate_scroll`): a view whose wheel
@@ -143,7 +197,10 @@ flag; the next printable character wraps first. Any cursor movement clears the f
 - **The primary screen reflows** on a width change: rows joined by `wrapped` are re-split at the new
   width, so a long line typed at 80 columns reads as one line at 120. Reflow runs over scrollback and
   screen together, keeps the cursor on the same character, and trims trailing blanks of each
-  logical line before re-splitting. A wide character never splits across rows (it moves down whole).
+  logical line before re-splitting. A wide character never splits across rows (it moves down whole),
+  and the padding that leaves is dropped by the next reflow. A pending wrap stays one, or becomes
+  the column after the character where there is now room. When the lines below the cursor come to
+  fill the screen by themselves, the cursor is left on the top row.
 - **The alternate screen does not reflow**: full-screen programs redraw on `SIGWINCH`, so its rows
   are truncated or padded.
 - **A height change** on the primary screen pushes rows from the top into scrollback when shrinking

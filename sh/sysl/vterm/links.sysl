@@ -116,8 +116,9 @@ impl Terminal
 
         for l in first..last
             val r = self.line(l)
+            val n = int(r.cells.len()) - (if self.padded(l) then 1 else 0)
 
-            for x in 0..<int(r.cells.len())
+            for x in 0..<n
                 val c = r.cells[usize(x)]
 
                 if c.width == 0 then continue
@@ -157,7 +158,7 @@ impl Terminal
                 val uri: Buf[u8] = buf()
 
                 for k in i..<e
-                    encode_utf8(cps[usize(k)], uri)
+                    self.push_text(self.line(lines[usize(k)]).cells[usize(cols[usize(k)])], uri)
 
                 val text = from_utf8_unchecked(uri.view())
                 val id = (u64(1) << 63) | (u64(lines[usize(i)]) << 16) | u64(cols[usize(i)])

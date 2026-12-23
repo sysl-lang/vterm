@@ -132,7 +132,11 @@ struct Modes
      * as xterm's `alternateScroll` resource is.
      */
     alternate_scroll: bool
+    /** Mode 2027: a grapheme cluster takes one cell, or two, however many code points it is. Off
+     * until a program asks: a shell counts a code point at a time, as `wcwidth` does.
+     */
+    grapheme_clusters: bool
 end Modes
 
 default_modes() -> Modes = Modes(false, false, true, false, false, true, false, false, false, false,
-                                 NoTracking, DefaultEncoding, false)
+                                 NoTracking, DefaultEncoding, false, false)

@@ -39,15 +39,25 @@ plain_pen() -> Pen = Pen(Default, Default, Default, 0, 0)
 
 /** One cell. `width` is 1 for an ordinary character, 2 for the first half of a wide one, and 0 for
  * the spacer a wide character's second half is. `cp` 0 with width 1 is a blank never written.
- * `extra` is 0 or the index of the combining marks written on this cell, in the screen's table.
+ * `extra` is 0 or the index of what else is in the cell -- combining marks and, under mode 2027, the
+ * rest of a grapheme cluster -- in the screen's table; `Terminal.cell_text` reads it.
  */
 struct Cell derives Eq
     cp: u32
     extra: u32
     width: u8
+    /** The blank left at a row's end because the wide character after it did not fit there. Nobody
+     * wrote it. `Terminal.padded` says whether it still is one.
+     */
+    padding: bool
+    /** Written straight after the character before it and one grapheme cluster with it, in a cell of
+     * its own because that is what the program counts. `Terminal.cluster_at` puts the two together.
+     */
+    joined: bool
     pen: Pen
+end Cell
 
 /** A blank cell drawn with a pen's background, as erasing leaves it (ECMA-48's erase fills with the
  * current background in xterm; nothing else of the pen carries over).
  */
-blank_cell(pen: Pen) -> Cell = Cell(0, 0, 1, Pen(Default, pen.bg, Default, 0, 0))
+blank_cell(pen: Pen) -> Cell = Cell(0, 0, 1, false, false, Pen(Default, pen.bg, Default, 0, 0))

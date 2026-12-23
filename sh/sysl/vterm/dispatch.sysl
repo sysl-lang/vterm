@@ -122,7 +122,7 @@ impl Terminal
             val r = self.row(y)
 
             for x in 0..<self.cols
-                r.cells[usize(x)] = Cell(0x45, 0, 1, plain_pen())
+                r.cells[usize(x)] = Cell(0x45, 0, 1, false, false, plain_pen())
 
             self.grid[usize(y)].wrapped = false
 
@@ -144,6 +144,7 @@ impl Terminal
         self.uris.clear()
         self.link_ids.clear()
         self.marks.clear()
+        self.mark_ids.clear()
         self.title = ""
         self.view_offset = 0
         self.reset_tabs()
@@ -175,6 +176,7 @@ impl Terminal
             if f == 0x6C then self.private_modes(false)
             if f == 0x4A then self.erase_display(int(p.param(0, 0)))
             if f == 0x4B then self.erase_line(int(p.param(0, 0)))
+            if f == 0x70 && i == 0x24 then self.report_mode("?", p.param(0, 0), self.private_mode(p.param(0, 0)))
 
             return
 
@@ -193,6 +195,15 @@ impl Terminal
 
         if i == 0x21
             if f == 0x70 then self.soft_reset()
+
+            return
+
+        if i == 0x24
+            if f == 0x70
+                val mode = p.param(0, 0)
+                val on = if mode == 4 then Some(self.modes.insert) elif mode == 20 then Some(self.modes.newline) else None
+
+                self.report_mode("", mode, on)
 
             return
 
@@ -304,22 +315,57 @@ impl Terminal
         self.replies.extend(out.view())
     end report_cursor
 
+    // DECRPM, the answer to DECRQM: 1 for a mode that is set, 2 for one that is reset, 0 for one this
+    // terminal does not have.
+    private[vterm] report_mode(*self, marker: string, mode: u32, on: Option[bool])
+        val state = on match
+            Some(set) -> if set then 1 else 2
+            None -> 0
+
+        self.reply(s"\x1b[${marker}${mode};${state}$$y")
+
+    // Whether a private mode is set, or `None` for one not known. 1048 saves or restores a cursor
+    // and has no state to ask for.
+    private[vterm] private_mode(*self, mode: u32) -> Option[bool]
+        val m = self.modes
+
+        mode match
+            1 -> Some(m.cursor_keys_app)
+            5 -> Some(m.reverse_video)
+            6 -> Some(m.origin)
+            7 -> Some(m.autowrap)
+            9 -> Some(m.mouse == X10)
+            25 -> Some(m.cursor_visible)
+            47 | 1047 | 1049 -> Some(self.on_alt)
+            1000 -> Some(m.mouse == Normal)
+            1002 -> Some(m.mouse == ButtonEvent)
+            1003 -> Some(m.mouse == AnyEvent)
+            1004 -> Some(m.focus_events)
+            1005 -> Some(m.mouse_encoding == Utf8Encoding)
+            1006 -> Some(m.mouse_encoding == SgrEncoding)
+            1007 -> Some(m.alternate_scroll)
+            1015 -> Some(m.mouse_encoding == UrxvtEncoding)
+            2004 -> Some(m.bracketed_paste)
+            2027 -> Some(m.grapheme_clusters)
+            _ -> None
+    end private_mode
+
     // REP: the last character printed, again `n` times.
     private[vterm] repeat(*self, n: int)
-        var x = if self.pending then self.x else self.x - 1
+        val x = self.marked()
 
         if x < 0 then return
 
-        val r = self.row(self.y)
+        val c = self.cell(self.y, x)
 
-        if r.cells[usize(x)].width == 0 && x > 0 then x -= 1
-
-        val c = r.cells[usize(x)].cp
-
-        if c == 0 then return
+        if c.cp == 0 then return
 
         for _ in 0..<min(n, 65535)
-            self.print(c)
+            self.print(c.cp)
+
+            if c.extra > 0
+                for m in self.marks[usize(c.extra - 1)]
+                    self.print(m)
     end repeat
 
     private[vterm] erase_display(*self, k: int)
@@ -435,6 +481,8 @@ impl Terminal
                     self.restore_cursor()
             else if mode == 2004
                 self.modes.bracketed_paste = on
+            else if mode == 2027
+                self.modes.grapheme_clusters = on
     end private_modes
 
     // -- SGR ---------------------------------------------------------------------------------------

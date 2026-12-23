@@ -1,0 +1,546 @@
+module sh.sysl.vterm
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{char_columns, cluster_columns,from_utf8_unchecked}
+
+// Wide characters, grapheme clusters and the cells round them. The expectations are from UAX #29
+// (what is one cluster), the terminal-unicode-core text for mode 2027 (a cluster in one cell,
+// U+FE0F widening it, consecutive writes only, both resets turning it off), DEC's description of
+// DECRQM and DECRPM, and ECMA-48 for ICH, DCH, ECH, EL and REP.
+
+private const ASTRONAUT: string = "\u{1F469}\u{200D}\u{1F680}"
+private const RAINBOW: string = "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}"
+private const US: string = "\u{1F1FA}\u{1F1F8}"
+private const GB: string = "\u{1F1EC}\u{1F1E7}"
+private const HEART: string = "\u{2764}\u{FE0F}"
+private const THUMB: string = "\u{1F44D}\u{1F3FD}"
+private const FAMILY: string = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+
+private const ON: string = "\x1b[?2027h"
+
+private fed(rows: int, cols: int, input: string) -> Terminal
+    var t = terminal(rows, cols)
+
+    t.feed_str(input)
+    sound(t)
+    t
+end fed
+
+// What holds of every grid: rows as long as the screen is wide, and a wide character's two cells
+// always together.
+private sound(t: Terminal)
+    for a in 0..<t.line_count()
+        val cells = t.line(a).cells
+
+        assert_eq(int(cells.len()), t.cols)
+
+        for x in 0..<t.cols
+            val w = cells[usize(x)].width
+
+            if w == 2 then assert(x + 1 < t.cols && cells[usize(x + 1)].width == 0, s"line ${a}: no second half at ${x}")
+            if w == 0 then assert(x > 0 && cells[usize(x - 1)].width == 2, s"line ${a}: a stray second half at ${x}")
+
+    assert(t.x >= 0 && t.x < t.cols && t.y >= 0 && t.y < t.rows)
+end sound
+
+// A line's characters as a view draws them, each with its columns: `ab[漢]2` is `a1 b1 漢2`.
+private drawn(t: Terminal, a: int) -> string
+    val out: Buf[u8] = buf()
+    var x = 0
+
+    while x < t.cols
+        val c = t.cluster_at(a, x)
+
+        if c.text.len > 0
+            if out.len() > 0 then out.push(0x20)
+
+            out.extend(s"${c.col}:${c.text}/${c.width}".bytes)
+
+        assert_eq(c.col, x)
+        x += c.width
+
+    from_utf8_unchecked(out.view())
+end drawn
+
+private replied(t: *Terminal, query: string) -> string
+    t.feed_str(query)
+
+    val b = t.take_replies()
+
+    from_utf8_unchecked(b.view())
+
+// -- padding ------------------------------------------------------------------------------------------
+
+@test
+the_column_a_wide_character_did_not_fit_in_is_not_text()
+    var t = fed(4, 10, "abc漢字de")
+
+    t.resize(4, 4)
+    sound(t)
+    assert_eq(t.text(0), "abc")
+    assert(t.padded(0) && !t.padded(1) && !t.padded(2))
+    assert_eq(t.text(1), "漢字")
+    t.resize(4, 10)
+    sound(t)
+    assert_eq(t.text(0), "abc漢字de")
+    assert_eq(t.cell(0, 3).cp, 0x6F22)
+    assert(!t.padded(0))
+end the_column_a_wide_character_did_not_fit_in_is_not_text
+
+@test
+padding_made_by_printing_goes_when_the_line_is_widened()
+    var t = fed(4, 4, "\x1b[44mabc漢字de")
+
+    assert(t.padded(0))
+    // The background it was erased with is what is drawn there.
+    assert(t.cell(0, 3).pen.bg == Indexed(4))
+    t.resize(4, 10)
+    assert_eq(t.text(0), "abc漢字de")
+
+@test
+padding_in_the_scrollback_goes_too()
+    var t = fed(1, 4, "abc漢字de")
+
+    assert_eq(t.scrollback_len(), 2)
+    assert(t.padded(0))
+    t.resize(1, 10)
+    assert_eq(t.text(0), "abc漢字de")
+
+@test
+many_widths_and_back_leave_a_line_as_it_was()
+    val line = s"abc漢字de${US}語f漢 漢漢x"
+    var t = fed(3, 40, line)
+
+    for cols in [7, 3, 5, 2, 11, 4, 9, 40]
+        t.resize(3, cols)
+        sound(t)
+
+    assert_eq(t.text(0), line)
+
+@test
+padding_whose_character_was_written_over_is_a_blank()
+    var t = fed(4, 4, "abc漢\x1b[2;1Hxy")
+
+    assert(!t.padded(0))
+    t.resize(4, 10)
+    assert_eq(t.text(0), "abc xy")
+
+@test
+padding_written_over_is_text()
+    var t = fed(4, 4, "abc漢\x1b[1;4HZ")
+
+    assert(!t.padded(0))
+    t.resize(4, 10)
+    assert_eq(t.text(0), "abcZ漢")
+
+@test
+a_wide_character_written_again_keeps_its_padding()
+    val t = fed(4, 4, "abc漢\x1b[2;1H字")
+
+    assert(t.padded(0))
+
+@test
+a_match_runs_over_the_padding_and_not_into_it()
+    var t = fed(4, 4, "abc漢字de")
+    var q = search("c漢")
+
+    while q.step(&t) do ()
+
+    val r = q.ranges(&t)
+
+    assert_eq(int(r.len()), 1)
+    assert(r[0] == TextRange(0, 2, 1, 2))
+
+    var blank = search("c 漢")
+
+    while blank.step(&t) do ()
+
+    assert_eq(blank.count(), 0)
+end a_match_runs_over_the_padding_and_not_into_it
+
+@test
+a_url_goes_on_over_the_padding()
+    val t = fed(4, 12, "https://a.x漢/b c")
+
+    assert(t.padded(0))
+    assert_eq(t.links_on_row(0)[0].uri, "https://a.x漢/b")
+    assert_eq(t.links_on_row(0)[0].end, 11)
+    assert_eq(t.links_on_row(1)[0].uri, "https://a.x漢/b")
+
+@test
+a_url_keeps_the_marks_in_it()
+    val t = fed(2, 30, "https://a.example/cafe\u{301}s")
+
+    assert_eq(t.links_on_row(0)[0].uri, "https://a.example/cafe\u{301}s")
+
+@test
+a_new_size_keeps_the_cursor_on_a_wide_characters_second_cell()
+    var t = fed(3, 10, "ab漢字\x1b[1;4H")
+
+    t.resize(3, 3)
+    sound(t)
+    assert_eq(t.y, 1)
+    assert_eq(t.x, 1)
+
+@test
+a_new_size_keeps_the_next_character_after_the_last()
+    var t = fed(3, 4, "abcd")
+
+    t.resize(3, 8)
+    t.feed_str("e")
+    assert_eq(t.text(0), "abcde")
+
+    var n = fed(3, 4, "abcd")
+
+    n.resize(3, 2)
+    n.feed_str("e")
+    n.resize(3, 8)
+    assert_eq(n.text(0), "abcde")
+end a_new_size_keeps_the_next_character_after_the_last
+
+@test
+a_new_size_that_fills_the_screen_below_the_cursor_leaves_it_on_the_top_row()
+    var t = fed(2, 8, "ab\r\ncdefgh\x1b[1;2H")
+
+    t.resize(2, 2)
+    sound(t)
+    assert_eq(t.y, 0)
+    t.feed_str("Z")
+    assert_eq(t.text(0), "eZ")
+
+@test
+one_column_has_no_room_for_a_wide_character()
+    var t = fed(3, 4, "a漢b")
+
+    t.resize(3, 1)
+    sound(t)
+    t.feed_str("漢\u{301}c")
+    sound(t)
+
+// -- clusters without the mode ------------------------------------------------------------------------
+
+@test
+without_the_mode_the_cursor_goes_where_wcwidth_says()
+    assert_eq(fed(2, 20, ASTRONAUT).x, 4)
+    assert_eq(fed(2, 20, RAINBOW).x, 3)
+    assert_eq(fed(2, 20, US).x, 2)
+    assert_eq(fed(2, 20, HEART).x, 1)
+    assert_eq(fed(2, 20, THUMB).x, 4)
+    assert_eq(fed(2, 20, FAMILY).x, 6)
+
+@test
+without_the_mode_a_sequence_is_drawn_as_one_character()
+    assert_eq(drawn(fed(2, 20, s"a${ASTRONAUT}b"), 0), s"0:a/1 1:${ASTRONAUT}/4 5:b/1")
+    assert_eq(drawn(fed(2, 20, RAINBOW), 0), s"0:${RAINBOW}/3")
+    assert_eq(drawn(fed(2, 20, s"${US}${GB}${US}"), 0), s"0:${US}/2 2:${GB}/2 4:${US}/2")
+    assert_eq(drawn(fed(2, 20, HEART), 0), s"0:${HEART}/1")
+    assert_eq(drawn(fed(2, 20, s"${THUMB}${THUMB}"), 0), s"0:${THUMB}/4 4:${THUMB}/4")
+    assert_eq(drawn(fed(2, 20, FAMILY), 0), s"0:${FAMILY}/6")
+
+@test
+every_column_of_a_sequence_answers_the_same_character()
+    val t = fed(2, 20, s"a${ASTRONAUT}b")
+
+    for x in 1..4
+        assert(t.cluster_at(0, x) == Cluster(1, 4, ASTRONAUT))
+
+    assert(t.cluster_at(0, 7) == Cluster(7, 1, ""))
+
+@test
+a_pen_change_does_not_part_a_sequence_and_a_movement_does()
+    assert_eq(drawn(fed(2, 20, "\u{1F1FA}\x1b[1m\u{1F1F8}"), 0), s"0:${US}/2")
+    assert_eq(drawn(fed(2, 20, "\u{1F1FA}\x1b[1;2H\u{1F1F8}"), 0), "0:\u{1F1FA}/1 1:\u{1F1F8}/1")
+
+// A line editor that takes back the last character it counted moves left and erases.
+@test
+taking_back_the_end_of_a_sequence_leaves_its_start()
+    assert_eq(drawn(fed(2, 20, s"${ASTRONAUT}\x08\x08\x1b[K"), 0), "0:\u{1F469}\u{200D}/2")
+    assert_eq(drawn(fed(2, 20, s"${US}\x08 \x08"), 0), "0:\u{1F1FA}/1 1: /1")
+
+@test
+a_sequence_whose_start_is_written_over_is_not_one()
+    assert_eq(drawn(fed(2, 20, s"${US}\x1b[1;1Ha"), 0), "0:a/1 1:\u{1F1F8}/1")
+    assert_eq(drawn(fed(2, 20, s"${ASTRONAUT}\x1b[1;1Hab"), 0), "0:a/1 1:b/1 2:\u{1F680}/2")
+
+@test
+a_sequence_split_by_a_wrap_is_drawn_whole_once_there_is_room()
+    var t = fed(3, 3, s"ab${US}")
+
+    assert_eq(drawn(t, 0), "0:a/1 1:b/1 2:\u{1F1FA}/1")
+    assert_eq(drawn(t, 1), "0:\u{1F1F8}/1")
+    t.resize(3, 8)
+    assert_eq(drawn(t, 0), s"0:a/1 1:b/1 2:${US}/2")
+
+@test
+a_flag_after_a_split_one_starts_afresh()
+    var t = fed(3, 3, s"ab${US}${GB}")
+
+    assert_eq(drawn(t, 1), s"0:\u{1F1F8}/1 1:${GB}/2")
+
+// -- mode 2027 ----------------------------------------------------------------------------------------
+
+@test
+mode_2027_is_off_until_asked_for_and_can_be_queried()
+    var t = terminal(2, 20)
+
+    assert_eq(replied(&t, "\x1b[?2027$p"), "\x1b[?2027;2$y")
+    assert_eq(replied(&t, "\x1b[?2027h\x1b[?2027$p"), "\x1b[?2027;1$y")
+    assert_eq(replied(&t, "\x1b[?2027l\x1b[?2027$p"), "\x1b[?2027;2$y")
+
+@test
+both_resets_turn_mode_2027_off()
+    var t = terminal(2, 20)
+
+    assert_eq(replied(&t, "\x1b[?2027h\x1b[!p\x1b[?2027$p"), "\x1b[?2027;2$y")
+    assert_eq(replied(&t, "\x1b[?2027h\x1bc\x1b[?2027$p"), "\x1b[?2027;2$y")
+
+@test
+a_mode_query_answers_for_each_mode_and_for_none()
+    var t = terminal(4, 20)
+
+    assert_eq(replied(&t, "\x1b[?7$p\x1b[?25$p\x1b[?1$p"), "\x1b[?7;1$y\x1b[?25;1$y\x1b[?1;2$y")
+    assert_eq(replied(&t, "\x1b[?1002;1006;2004h\x1b[?1000$p\x1b[?1002$p\x1b[?1006$p\x1b[?2004$p"),
+              "\x1b[?1000;2$y\x1b[?1002;1$y\x1b[?1006;1$y\x1b[?2004;1$y")
+    assert_eq(replied(&t, "\x1b[?1049$p\x1b[?1049h\x1b[?1049$p"), "\x1b[?1049;2$y\x1b[?1049;1$y")
+    assert_eq(replied(&t, "\x1b[4$p\x1b[4h\x1b[4$p\x1b[20$p"), "\x1b[4;2$y\x1b[4;1$y\x1b[20;2$y")
+    assert_eq(replied(&t, "\x1b[?9999$p\x1b[3$p"), "\x1b[?9999;0$y\x1b[3;0$y")
+end a_mode_query_answers_for_each_mode_and_for_none
+
+@test
+under_the_mode_a_cluster_is_one_character_two_cells_wide()
+    for s in [ASTRONAUT, RAINBOW, US, HEART, THUMB, FAMILY, "1\u{FE0F}\u{20E3}"]
+        val t = fed(2, 20, s"${ON}a${s}b")
+
+        assert_eq(t.x, 4)
+        assert_eq(t.cell_text(t.cell(0, 1)), s)
+        assert_eq(drawn(t, 0), s"0:a/1 1:${s}/2 3:b/1")
+
+// What a program measuring with the standard library expects.
+@test
+under_the_mode_a_cluster_is_as_wide_as_the_library_says()
+    for s in ["e\u{301}", "한", "\u{1112}\u{1161}\u{11AB}", "\u{915}\u{94D}\u{937}", "\u{261D}\u{1F3FD}", "\u{263A}\u{FE0E}",
+              "\u{1F1FA}", "\u{2630}", "\u{1F44D}\u{FE0E}", "\u{A9}\u{FE0F}", "#\u{20E3}", ASTRONAUT, HEART]
+        assert_eq(fed(2, 20, s"${ON}${s}").x, int(cluster_columns(s.bytes)))
+
+@test
+under_the_mode_flags_pair_off()
+    val t = fed(2, 20, s"${ON}${US}${GB}\u{1F1FA}")
+
+    assert_eq(drawn(t, 0), s"0:${US}/2 2:${GB}/2 4:\u{1F1FA}/2")
+
+@test
+under_the_mode_only_what_is_written_together_joins()
+    val t = fed(2, 20, s"${ON}\u{1F469}\u{200D}\x1b[1;3H\u{1F680}")
+
+    assert_eq(drawn(t, 0), "0:\u{1F469}\u{200D}/2 2:\u{1F680}/2")
+
+@test
+under_the_mode_a_cluster_split_across_feeds_is_still_one()
+    var t = fed(2, 20, ON)
+
+    for b in ASTRONAUT.bytes
+        t.feed([b][..])
+
+    assert_eq(drawn(t, 0), s"0:${ASTRONAUT}/2")
+
+@test
+a_selector_at_the_right_margin_takes_the_character_to_the_next_row()
+    var t = fed(3, 4, s"${ON}abc${HEART}d")
+
+    assert_eq(t.text(0), "abc")
+    assert(t.padded(0))
+    assert_eq(drawn(t, 1), s"0:${HEART}/2 2:d/1")
+    t.resize(3, 10)
+    assert_eq(t.text(0), s"abc${HEART}d")
+
+@test
+a_selector_at_the_right_margin_widens_nothing_without_autowrap()
+    val t = fed(3, 4, s"${ON}\x1b[?7labc${HEART}")
+
+    assert_eq(drawn(t, 0), s"0:a/1 1:b/1 2:c/1 3:${HEART}/1")
+    assert_eq(t.text(1), "")
+
+@test
+a_selector_widens_over_what_was_there()
+    assert_eq(drawn(fed(2, 8, s"${ON}abcd\r${HEART}"), 0), s"0:${HEART}/2 2:c/1 3:d/1")
+    assert_eq(drawn(fed(2, 8, s"${ON}a漢d\r${HEART}"), 0), s"0:${HEART}/2 3:d/1")
+    // Insert mode moves the rest along instead.
+    assert_eq(drawn(fed(2, 8, s"${ON}abcd\r\x1b[4h${HEART}"), 0), s"0:${HEART}/2 2:a/1 3:b/1 4:c/1 5:d/1")
+
+@test
+a_selector_widening_into_the_last_column_leaves_the_wrap_pending()
+    val t = fed(2, 4, s"${ON}ab${HEART}c")
+
+    assert_eq(drawn(t, 0), s"0:a/1 1:b/1 2:${HEART}/2")
+    assert_eq(t.text(1), "c")
+
+@test
+repeating_a_cluster_repeats_all_of_it()
+    assert_eq(drawn(fed(2, 20, s"${ON}${US}\x1b[2b"), 0), s"0:${US}/2 2:${US}/2 4:${US}/2")
+    assert_eq(drawn(fed(2, 20, "e\u{301}\x1b[2b"), 0), "0:e\u{301}/1 1:e\u{301}/1 2:e\u{301}/1")
+
+@test
+a_cluster_reflows_whole()
+    var t = fed(4, 10, s"${ON}abc${ASTRONAUT}${US}")
+
+    t.resize(4, 4)
+    sound(t)
+    assert_eq(drawn(t, 1), s"0:${ASTRONAUT}/2 2:${US}/2")
+    t.resize(4, 10)
+    assert_eq(drawn(t, 0), s"0:a/1 1:b/1 2:c/1 3:${ASTRONAUT}/2 5:${US}/2")
+
+// -- inside a wide character --------------------------------------------------------------------------
+
+@test
+writing_on_either_half_blanks_the_other()
+    for s in ["漢", s"${ON}${ASTRONAUT}"]
+        assert_eq(drawn(fed(2, 8, s"${s}\x1b[1;1Hx"), 0), "0:x/1")
+        assert_eq(drawn(fed(2, 8, s"${s}\x1b[1;2Hx"), 0), "1:x/1")
+
+@test
+a_wide_character_over_the_halves_of_two_blanks_both()
+    assert_eq(drawn(fed(2, 8, "漢字\x1b[1;2H語"), 0), "1:語/2")
+
+@test
+erasing_half_a_wide_character_erases_it()
+    for s in ["a漢b", s"${ON}a${US}b"]
+        assert_eq(drawn(fed(2, 8, s"${s}\x1b[1;2H\x1b[X"), 0), "0:a/1 3:b/1")
+        assert_eq(drawn(fed(2, 8, s"${s}\x1b[1;3H\x1b[X"), 0), "0:a/1 3:b/1")
+        assert_eq(drawn(fed(2, 8, s"${s}\x1b[1;3H\x1b[K"), 0), "0:a/1")
+        assert_eq(drawn(fed(2, 8, s"${s}\x1b[1;2H\x1b[1K"), 0), "3:b/1")
+
+@test
+inserting_before_a_wide_character_moves_it_whole_and_inside_it_breaks_it()
+    assert_eq(drawn(fed(2, 8, "a漢b\x1b[1;2H\x1b[@"), 0), "0:a/1 2:漢/2 4:b/1")
+    assert_eq(drawn(fed(2, 8, "a漢b\x1b[1;3H\x1b[@"), 0), "0:a/1 4:b/1")
+    // Half of one pushed over the right margin takes the other half with it.
+    assert_eq(drawn(fed(2, 4, "ab漢\x1b[1;1H\x1b[@"), 0), "1:a/1 2:b/1")
+
+@test
+insert_mode_writes_before_a_wide_character()
+    assert_eq(drawn(fed(2, 8, "漢b\r\x1b[4hx"), 0), "0:x/1 1:漢/2 3:b/1")
+
+@test
+deleting_half_a_wide_character_deletes_it()
+    assert_eq(drawn(fed(2, 8, "a漢b\x1b[1;2H\x1b[P"), 0), "0:a/1 2:b/1")
+    assert_eq(drawn(fed(2, 8, "a漢b\x1b[1;3H\x1b[P"), 0), "0:a/1 2:b/1")
+    assert_eq(drawn(fed(2, 8, "a漢b\x1b[1;1H\x1b[2P"), 0), "1:b/1")
+    assert_eq(drawn(fed(2, 8, "a漢b\x1b[1;2H\x1b[2P"), 0), "0:a/1 1:b/1")
+
+// -- the right margin ---------------------------------------------------------------------------------
+
+@test
+without_autowrap_a_wide_character_with_no_room_is_not_drawn()
+    val t = fed(2, 4, "\x1b[?7labc漢")
+
+    assert_eq(t.text(0), "abc")
+    assert_eq(t.x, 3)
+    assert_eq(t.text(1), "")
+
+// Its marks are not the character's before it.
+@test
+marks_on_a_character_not_drawn_are_not_drawn()
+    assert_eq(fed(2, 4, "\x1b[?7labc漢\u{301}").text(0), "abc")
+    assert_eq(fed(2, 4, s"${ON}\x1b[?7labc${ASTRONAUT}").text(0), "abc")
+
+@test
+without_autowrap_the_last_column_is_written_again_over_a_wide_character()
+    assert_eq(drawn(fed(2, 4, "\x1b[?7lab漢x"), 0), "0:a/1 1:b/1 3:x/1")
+
+@test
+a_mark_joins_the_character_in_the_last_column()
+    assert_eq(fed(2, 4, "abce\u{301}").text(0), "abce\u{301}")
+    assert_eq(fed(2, 4, "\x1b[?7labce\u{301}").text(0), "abce\u{301}")
+    assert_eq(fed(2, 4, "\x1b[?7lab漢\u{301}").text(0), "ab漢\u{301}")
+
+@test
+a_mark_joins_a_wide_character()
+    assert_eq(fed(2, 8, "か漢\u{3099}x").text(0), "か漢\u{3099}x")
+    assert_eq(fed(2, 4, "ab漢\u{3099}x").text(0), "ab漢\u{3099}")
+    // From after it, and from its second cell, when the cursor has moved.
+    assert_eq(fed(2, 8, "漢x\x1b[1;3H\u{301}").text(0), "漢\u{301}x")
+    assert_eq(fed(2, 8, "漢x\x1b[1;2H\u{301}").text(0), "漢\u{301}x")
+
+@test
+repeating_in_the_last_column_without_autowrap_repeats_what_is_there()
+    assert_eq(fed(2, 4, "\x1b[?7labcd\x1b[2b").text(0), "abcd")
+
+// -- limits -------------------------------------------------------------------------------------------
+
+@test
+marks_without_end_are_dropped_past_the_limit()
+    val out: Buf[u8] = buf()
+
+    out.push(0x65)
+
+    for _ in 0..<1000
+        out.extend("\u{301}".bytes)
+
+    var t = terminal(2, 8)
+
+    t.feed(out.view())
+    assert_eq(t.marks[usize(t.cell(0, 0).extra - 1)].len(), max_cluster - 1)
+    assert_eq(t.x, 1)
+end marks_without_end_are_dropped_past_the_limit
+
+@test
+the_table_of_marks_grows_with_what_is_different()
+    var t = terminal(2, 8)
+
+    for _ in 0..<1000
+        t.feed_str("e\u{301}a\u{301}\u{302}")
+
+    assert_eq(t.marks.len(), 2)
+    // A mark added to one cell is not added to the others with the same marks.
+    t.feed_str("\r\ne\u{301}e\u{301}\u{302}")
+    assert_eq(t.text(1), "e\u{301}e\u{301}\u{302}")
+
+// Pseudo-random output, sizes and modes: whatever is written, the grid stays one.
+@test
+any_mixture_leaves_the_grid_sound()
+    val pieces = ["a", "bc ", "漢", "字", ASTRONAUT, RAINBOW, US, HEART, THUMB, "\u{301}", "\u{200D}", "\u{FE0F}", "\u{1F1FA}",
+                  "\u{1F680}", "\r", "\n", "\x08", "\t", "\x1b[@", "\x1b[3@", "\x1b[P", "\x1b[2P", "\x1b[X", "\x1b[2X", "\x1b[K",
+                  "\x1b[1K", "\x1b[J", "\x1b[1J", "\x1b[L", "\x1b[M", "\x1b[S", "\x1b[T", "\x1b[3b", "\x1b[2;3H", "\x1b[1;2H",
+                  "\x1b[C", "\x1b[4D", "\x1b[4h", "\x1b[4l", "\x1b[?7h", "\x1b[?7l", ON, "\x1b[?2027l", "\x1b[44m", "\x1b[m",
+                  "\x1b[?1049h", "\x1b[?1049l", "\x1b[2;3r", "\x1b[r", "\x1bM", "\x1b7", "\x1b8", "\x1b(0q\x1b(B", "\x1b[!p"]
+    var seed = 20261223u32
+
+    for _ in 0..<40
+        var t = terminal(4, 7, 6)
+
+        for _ in 0..<500
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 17)
+            seed = seed ^ (seed << 5)
+
+            if seed % 41 == 0
+                t.resize(1 + int((seed >> 8) % 6), 1 + int((seed >> 16) % 9))
+            else
+                t.feed_str(pieces[usize(seed >> 7) % pieces.len])
+
+            sound(t)
+
+        for a in 0..<t.line_count()
+            drawn(t, a)
+            t.links_on_row(0)
+end any_mixture_leaves_the_grid_sound
+
+@test
+widths_are_the_librarys_but_for_the_named_exceptions()
+    for cp in 0x300u32..0x3FFFF
+        val jamo = (cp >= 0x1160 && cp <= 0x11FF) || (cp >= 0xD7B0 && cp <= 0xDFFF)
+        val lately = (cp >= 0x2630 && cp <= 0x2637) || (cp >= 0x268A && cp <= 0x268F) || (cp >= 0x4DC0 && cp <= 0x4DFF) ||
+                     (cp >= 0x1D300 && cp <= 0x1D356) || (cp >= 0x1D360 && cp <= 0x1D376)
+
+        if !jamo && !lately then assert_eq(char_width(cp), int(char_columns(char(cp))), f"U+${cp}%04X")
+
+@test
+widths_are_what_wcwidth_answers()
+    for cp in [0x1F3FDu32, 0x1F1FA, 0x2764, 0x2630, 0x200D, 0xFE0F, 0x1161, 0x11A8, 0x1F260, 0x16FE4, 0x0C4D, 0xE0067]
+        val want = cp match
+            0x1F3FD | 0x1F260 -> 2
+            0x1F1FA | 0x2764 | 0x2630 -> 1
+            _ -> 0
+
+        assert_eq(char_width(cp), want)
