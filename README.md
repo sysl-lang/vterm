@@ -10,7 +10,7 @@ shell on a pseudo-terminal and connects the two. It is the core of the terminal 
 
 ```
 dependencies {
-  vterm { git = "github.com/sysl-lang/vterm", version = "0.1.0" }
+  vterm { git = "github.com/sysl-lang/vterm", version = "0.1.1" }
 }
 ```
 

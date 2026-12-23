@@ -116,12 +116,15 @@ impl Terminal
     private[vterm] alignment(*self)
         self.top = 0
         self.bottom = self.rows - 1
+        self.cut_above(0)
 
         for y in 0..<self.rows
             val r = self.row(y)
 
             for x in 0..<self.cols
                 r.cells[usize(x)] = Cell(0x45, 0, 1, plain_pen())
+
+            self.grid[usize(y)].wrapped = false
 
         self.modes.origin = false
         self.move_to(0, 0)
@@ -320,6 +323,8 @@ impl Terminal
 
     private[vterm] erase_display(*self, k: int)
         if k == 0
+            if self.x == 0 && self.y == 0 then self.cut_above(0)
+
             self.erase_cells(self.y, self.x, self.cols)
             self.grid[usize(self.y)].wrapped = false
             self.erase_rows(self.y + 1, self.rows)
@@ -366,14 +371,11 @@ impl Terminal
         if self.y < self.top || self.y > self.bottom then return
 
         val saved = self.top
-        val on_alt = self.on_alt
 
-        // A deletion never feeds the scrollback, even of the screen's top line.
-        self.on_alt = true
         self.top = self.y
-        self.scroll_up(n)
+        // A deletion never feeds the scrollback, even of the screen's top line.
+        self.shift_up(n, false)
         self.top = saved
-        self.on_alt = on_alt
         self.x = 0
         self.pending = false
     end delete_lines
@@ -411,6 +413,8 @@ impl Terminal
                 self.modes.mouse_encoding = if on then Utf8Encoding else DefaultEncoding
             else if mode == 1006
                 self.modes.mouse_encoding = if on then SgrEncoding else DefaultEncoding
+            else if mode == 1007
+                self.modes.alternate_scroll = on
             else if mode == 1015
                 self.modes.mouse_encoding = if on then UrxvtEncoding else DefaultEncoding
             else if mode == 47 || mode == 1047

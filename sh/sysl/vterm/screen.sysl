@@ -55,6 +55,14 @@ impl Scrollback
             self.rows[self.head] = r
             self.head = (self.head + 1) % self.cap
 
+    /** The newest row marked as continuing onto what follows it, or not; none kept, nothing done. */
+    set_newest_wrapped(*self, wrapped: bool)
+        val n = self.rows.len()
+
+        if n == 0 then return
+
+        self.rows[(self.head + n - 1) % n].wrapped = wrapped
+
     /** The newest row, taken back out (a screen growing taller pulls rows back down). */
     pop_newest(*self) -> Option[Row]
         val n = self.rows.len()
@@ -111,7 +119,12 @@ struct Modes
     newline: bool
     mouse: MouseTracking
     mouse_encoding: MouseEncoding
+    /** xterm's alternate scroll (1007): while the alternate screen is up and no mouse tracking is
+     * on, a view's wheel sends cursor up and down keys (`encode_key`). Off until a program asks,
+     * as xterm's `alternateScroll` resource is.
+     */
+    alternate_scroll: bool
 end Modes
 
 default_modes() -> Modes = Modes(false, false, true, false, false, true, false, false, false, false,
-                                 NoTracking, DefaultEncoding)
+                                 NoTracking, DefaultEncoding, false)

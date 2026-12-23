@@ -109,7 +109,11 @@ the whole grapheme as a string.
 `Screen` owns two grids, *primary* and *alternate*, each a `Buf[Row]` where `Row { cells:
 Buf[Cell], wrapped: bool }`. `wrapped` is true when the row's last column was written and the next
 character carried onto the following row: it is what joins rows into logical lines for reflow, URL
-detection and copy.
+detection and copy. **Whatever joins rows asks `continues(a)`, not the flag**: while the alternate
+screen is up the newest scrollback row is followed in the view by that screen's top row, which is
+not its continuation. The flag comes off when the two rows stop being neighbours -- a scroll region
+moving, lines inserted or deleted, the screen erased from its top row -- so that unrelated text is
+not read as one line.
 
 **Scrollback** is a `Buf[Row]` used as a ring with a capacity in rows (default 10 000; 0 disables
 it). A row scrolled off the top of the primary screen when the scroll region is the whole screen
@@ -120,7 +124,13 @@ a narrower region. `view_offset` is how far the view is scrolled back; the core 
 **Modes** kept: insert (IRM), origin (DECOM), autowrap (DECAWM), cursor keys application (DECCKM),
 keypad application (DECKPAM/DECKPNM), cursor visible (DECTCEM), reverse video (DECSCNM), bracketed
 paste (2004), focus reporting (1004), mouse tracking (9, 1000, 1002, 1003), mouse encoding (default,
-1005 UTF-8, 1006 SGR, 1015 urxvt), alternate screen (47, 1047, 1048, 1049), linefeed/newline (LNM).
+1005 UTF-8, 1006 SGR, 1015 urxvt), alternate screen (47, 1047, 1048, 1049), alternate scroll
+(1007), linefeed/newline (LNM).
+
+**Alternate scroll** (1007) is off until a program sets it, which is the default of xterm's
+`alternateScroll` resource. The core only keeps it (`modes.alternate_scroll`): a view whose wheel
+turns while `on_alt` is set, mouse tracking is off and the mode is on sends `encode_key(Up, 0)` or
+`encode_key(Down, 0)`, which follow DECCKM.
 
 **The pending wrap** is xterm's: writing the last column leaves the cursor there with a "wrap next"
 flag; the next printable character wraps first. Any cursor movement clears the flag.
@@ -153,9 +163,14 @@ Two sources, one API.
   reserved and `%`), detected over **logical lines** -- so a URL wrapped across rows by the terminal
   is one link. Trailing `.`, `,`, `;`, `:`, `!`, `?`, `'` and `"` are dropped, and a trailing `)`
   or `]` is dropped unless its opener is inside the URL (Wikipedia-style `(...)`).
+- **The limit**: a URL is found only in an unbroken run of URL characters of at most `url_limit`
+  (8192); a longer run holds no link at all, rather than part of an address. Looking for a row's
+  links therefore reads at most that far to each side of the row, however long its logical line is
+  (a hover over a 4 MB line costs what one over a paragraph does). A run cut off because its
+  continuation is behind the alternate screen is not a link either.
 
 ```
-struct LinkSpan { row: int, start: int, end: int, uri: string, id: u32 }
+struct LinkSpan { row: int, start: int, end: int, uri: string, id: u64 }
 Terminal.links_on_row(view_row) -> Buf[LinkSpan]   // every span touching that view line
 Terminal.link_at(view_row, col) -> Option[LinkSpan]
 ```

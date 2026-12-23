@@ -648,6 +648,218 @@ osc8_links_with_one_id_share_it_and_win_over_detection()
     assert_eq(l[0].id, l[1].id)
     assert_eq(l[2].uri, "https://z.z")
 
+// -- where one logical line ends ------------------------------------------------------------------------
+
+// The address a click at view row `i`, column `x`, would open, "" for none.
+private uri_at(t: Terminal, i: int, x: int) -> string = t.link_at(i, x).map(l -> l.uri).unwrap_or("")
+
+// A 1x10 terminal whose newest scrollback row is wrapped: "http://a.e" kept, "xample" on screen.
+private wrapped_into_scrollback() -> Terminal = term(1, 10, "http://a.example")
+
+private alternate_is_not_joined(mode: int)
+    var t = wrapped_into_scrollback()
+
+    t.feed_str(s"\x1b[?${mode}h\x1b[2J\x1b[Hsecret")
+    assert_eq(t.text(0), "secret")
+    assert(t.link_at(0, 0) == None, uri_at(t, 0, 0))
+
+    // Scrolled back, the row cut off from its continuation is no address either.
+    t.scroll_view(1)
+    assert(t.link_at(0, 0) == None, uri_at(t, 0, 0))
+    assert(t.link_at(0, 9) == None, uri_at(t, 0, 9))
+
+    // Back on the primary the two halves are one line again.
+    t.feed_str(s"\x1b[?${mode}l")
+    assert_eq(uri_at(t, 0, 0), "http://a.example")
+    t.scroll_view(1)
+    assert_eq(uri_at(t, 0, 0), "http://a.example")
+end alternate_is_not_joined
+
+@test
+mode_47_is_not_joined_to_the_scrollback()
+    alternate_is_not_joined(47)
+
+@test
+mode_1047_is_not_joined_to_the_scrollback()
+    alternate_is_not_joined(1047)
+
+@test
+mode_1049_is_not_joined_to_the_scrollback()
+    alternate_is_not_joined(1049)
+
+@test
+a_resize_on_the_alternate_screen_keeps_the_screens_apart()
+    for cols in [8, 12, 20]
+        var t = wrapped_into_scrollback()
+
+        t.feed_str("\x1b[?1049h\x1b[Hsecret")
+        t.resize(1, cols)
+        assert(t.link_at(0, 0) == None, uri_at(t, 0, 0))
+        t.feed_str("\x1b[?1049l")
+        assert_eq(uri_at(t, 0, 0), "http://a.example")
+
+@test
+clearing_the_scrollback_after_a_wrapped_row_leaves_nothing_to_join()
+    var t = wrapped_into_scrollback()
+
+    t.feed_str("\x1b[3J")
+    assert_eq(t.scrollback_len(), 0)
+    assert(t.link_at(0, 0) == None, uri_at(t, 0, 0))
+
+    var u = wrapped_into_scrollback()
+
+    u.feed_str("\x1b[?1049h\x1b[Hsecret\x1b[3J")
+    assert(u.link_at(0, 0) == None, uri_at(u, 0, 0))
+    u.feed_str("\x1b[?1049l")
+    assert(u.link_at(0, 0) == None, uri_at(u, 0, 0))
+
+@test
+a_cleared_screen_is_not_joined_to_the_scrollback()
+    for clear in ["\x1b[H\x1b[2J", "\x1b[H\x1b[J", "\x1b[2;1H\x1b[1J\x1b[H", "\x1b#8\x1b[H"]
+        var t = terminal(2, 10)
+
+        t.feed_str("http://a.example\r\n")
+        assert_eq(t.scrollback_len(), 1)
+        t.feed_str(clear)
+        t.feed_str("secret")
+        t.scroll_view(1)
+        assert_eq(uri_at(t, 0, 0), "http://a.e")
+        assert(t.link_at(1, 0) == None, uri_at(t, 1, 0))
+
+// A 3x10 screen holding "http://a.e" wrapped into "xample", the first half in the scrollback.
+private split_at_the_top() -> Terminal
+    var t = term(3, 10, "http://a.example\r\n\r\n")
+
+    assert_eq(t.scrollback_len(), 1)
+    assert_eq(t.text(0), "xample")
+    t
+
+@test
+a_region_starting_at_the_top_row_leaves_the_scrollback_behind()
+    // Each moves another row under the wrapped one: a narrower region's scroll, a line deletion, a
+    // line insertion, a scroll down and a reverse index.
+    for op in ["\x1b[1;2r\x1b[S", "\x1b[H\x1b[M", "\x1b[H\x1b[L", "\x1b[T", "\x1b[H\x1bM"]
+        var t = split_at_the_top()
+
+        t.feed_str("\x1b[2;1Hother")
+        t.feed_str(op)
+        t.feed_str("\x1b[r\x1b[Hsecret")
+        t.scroll_view(1)
+        assert_eq(uri_at(t, 0, 0), "http://a.e")
+        assert(t.link_at(1, 0) == None, uri_at(t, 1, 0))
+
+@test
+a_scroll_region_is_cut_off_above_its_top_row()
+    for op in ["\x1b[S", "\x1b[T", "\x1b[M", "\x1b[L"]
+        // "http://a.e" on row 0, its continuation on row 1, which the region starts at.
+        var t = term(4, 10, "http://a.example\r\n\r\nzzz\x1b[2;4r\x1b[2;1H")
+
+        t.feed_str(op)
+        t.feed_str("\x1b[2;1Hsecret")
+        assert_eq(uri_at(t, 0, 0), "http://a.e")
+        assert(t.link_at(1, 0) == None, uri_at(t, 1, 0))
+
+@test
+a_row_scrolled_up_out_of_a_region_leaves_the_row_below_it()
+    var t = term(4, 10, "\x1b[2;1Hhttp://a.example")
+
+    t.feed_str("\x1b[1;2r\x1b[S\x1b[2;1Hsecret")
+    assert_eq(uri_at(t, 0, 0), "http://a.e")
+
+@test
+a_row_scrolled_down_to_a_region_bottom_leaves_the_row_below_it()
+    var t = term(4, 10, "http://a.example\x1b[3;1Hsecret")
+
+    // Row 1 ("xample") falls out of the region and "http://a.e" lands on it, above "secret".
+    t.feed_str("\x1b[1;2r\x1b[T")
+    assert_eq(uri_at(t, 1, 0), "http://a.e")
+    assert(t.link_at(2, 0) == None, uri_at(t, 2, 0))
+
+@test
+a_wrap_that_scrolls_still_joins_the_line()
+    // At a region's bottom, on the alternate screen, and with no scrollback to keep a row.
+    var t = term(4, 10, "\x1b[1;2r\x1b[2;1Hhttp://a.example")
+
+    assert_eq(uri_at(t, 0, 0), "http://a.example")
+
+    var u = term(2, 10, "\x1b[?1049h\x1b[2;1Hhttp://a.example")
+
+    assert_eq(uri_at(u, 0, 0), "http://a.example")
+
+    var v = terminal(2, 10, 0)
+
+    v.feed_str("\x1b[2;1Hhttp://a.example")
+    assert_eq(uri_at(v, 1, 0), "http://a.example")
+
+@test
+a_wrap_below_the_region_overwrites_its_row_and_joins_nothing()
+    var t = term(4, 10, "\x1b[1;2r\x1b[4;1Hhttp://a.example")
+
+    assert_eq(t.text(3), "xample/a.e")
+    assert(!t.row(3).wrapped)
+
+@test
+continues_says_where_a_logical_line_goes_on()
+    var t = wrapped_into_scrollback()
+
+    assert(t.continues(0))
+    assert(!t.continues(1))
+    assert(!t.continues(-1))
+    t.feed_str("\x1b[?1049h")
+    assert(!t.continues(0))
+
+// -- how far a URL is looked for --------------------------------------------------------------------
+
+private repeated(c: string, n: int) -> string
+    val b: Buf[u8] = buf()
+
+    for _ in 0..<n
+        b.push(c.bytes[0])
+
+    text_of(b)
+
+@test
+a_url_of_the_limit_is_found_from_every_row_and_a_longer_one_from_none()
+    val url = "http://a.b/" + repeated("p", url_limit - 11)
+    var t = term(120, 80, "see " + url + " end")
+
+    for row in [0, 60, 102]
+        val l = t.links_on_row(row)
+
+        assert_eq(l.len(), 1)
+        assert_eq(l[0].uri.len, usize(url_limit))
+        assert_eq(l[0].id, t.links_on_row(0)[0].id)
+
+    var u = term(120, 80, "see " + url + "p end")
+
+    for row in [0, 60, 102]
+        assert_eq(u.links_on_row(row).len(), 0)
+
+@test
+a_url_deep_in_a_very_long_line_is_found_unchanged()
+    // 200000 characters of words, a URL, and as many again, all one logical line.
+    val words = repeated("w", 79) + " "
+    var t = terminal(3, 80, 10000)
+
+    for _ in 0..<2500
+        t.feed_str(words)
+
+    t.feed_str("see http://deep.example/x (ok) ")
+
+    for _ in 0..<2500
+        t.feed_str(words)
+
+    t.scroll_view(t.scrollback_len() - 2500)
+    assert_eq(uri_at(t, 0, 4), "http://deep.example/x")
+    assert_eq(t.links_on_row(1).len(), 0)
+
+@test
+an_address_inside_an_overlong_url_is_not_a_link_of_its_own()
+    var t = term(120, 80, "http://a.b/" + repeated("q", url_limit) + "?u=http://c.d/ ok")
+
+    for row in 0..<110
+        assert_eq(t.links_on_row(row).len(), 0)
+
 // -- input encoding -----------------------------------------------------------------------------------
 
 @test
@@ -712,6 +924,27 @@ focus_reports_only_when_asked()
     assert_eq(t.encode_focus(true).len(), 0)
     t.feed_str("\x1b[?1004h")
     assert_eq(text_of(t.encode_focus(false)), "\x1b[O")
+
+@test
+alternate_scroll_is_off_until_a_program_asks_for_it()
+    var t = terminal(2, 4)
+
+    assert(!t.modes.alternate_scroll)
+    t.feed_str("\x1b[?1007h")
+    assert(t.modes.alternate_scroll)
+
+    // It is a mode of the terminal, not of a screen.
+    t.feed_str("\x1b[?1049h")
+    assert(t.modes.alternate_scroll)
+    t.feed_str("\x1b[?1049l\x1b[?1007l")
+    assert(!t.modes.alternate_scroll)
+
+    // Among other modes in one sequence, and dropped by both resets.
+    for reset in ["\x1bc", "\x1b[!p"]
+        t.feed_str("\x1b[?1000;1007h")
+        assert(t.modes.alternate_scroll)
+        t.feed_str(reset)
+        assert(!t.modes.alternate_scroll)
 
 // -- width --------------------------------------------------------------------------------------------
 

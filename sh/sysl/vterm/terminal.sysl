@@ -141,6 +141,19 @@ impl Terminal
     /** The number of lines `line` reaches. */
     line_count(self) -> int = self.scrollback.len() + self.rows
 
+    /** Whether line `a` and line `a + 1` are one logical line: `a` wrapped, and what follows it is
+     * its continuation. While the alternate screen is up the newest scrollback row is followed by
+     * that screen's top row, which is no part of it. Whatever joins rows into lines asks this
+     * rather than reading `wrapped`.
+     */
+    continues(self, a: int) -> bool
+        a >= 0 && a + 1 < self.line_count() && self.line(a).wrapped && !self.cut_off(a)
+
+    // Whether line `a` wrapped and its continuation is on the primary screen, out of sight behind
+    // the alternate one.
+    private[vterm] cut_off(self, a: int) -> bool
+        self.on_alt && a + 1 == self.scrollback.len() && self.line(a).wrapped
+
     /** The line the view's row `i` shows, given how far it is scrolled back. */
     view_line(self, i: int) -> int = self.scrollback.len() - self.view_offset + i
 
@@ -230,11 +243,37 @@ impl Terminal
     end print
 
     // A wrap: the row is marked as continuing, and the cursor goes to the start of the next.
+    // The flag is set after the move, on wherever the row has gone: scrolling takes the flag off a
+    // region's bottom row. Where the cursor could not move (the last row, below the region) the next
+    // characters overwrite the row, and nothing continues it.
     private[vterm] wrap_line(*self)
-        self.grid[usize(self.y)].wrapped = true
+        val y = self.y
+        val feeds = self.feeds_scrollback()
+
         self.index()
+
+        if self.y != y
+            self.grid[usize(y)].wrapped = true
+        else if y == self.bottom
+            if y > self.top
+                self.grid[usize(y - 1)].wrapped = true
+            else if feeds
+                self.scrollback.set_newest_wrapped(true)
+
         self.x = 0
         self.pending = false
+    end wrap_line
+
+    // Whether a row scrolled off the top is kept.
+    private[vterm] feeds_scrollback(self) -> bool = self.top == 0 && self.bottom == self.rows - 1 && !self.on_alt
+
+    // Screen row `y` no longer follows on from the line before it -- which for the primary screen's
+    // top row is the newest in the scrollback.
+    private[vterm] cut_above(*self, y: int)
+        if y > 0
+            self.grid[usize(y - 1)].wrapped = false
+        else if !self.on_alt
+            self.scrollback.set_newest_wrapped(false)
 
     // A combining mark joins the character before the cursor -- the one just written.
     private[vterm] combine(*self, m: u32)
@@ -294,6 +333,8 @@ impl Terminal
     end erase_cells
 
     private[vterm] erase_rows(*self, from: int, to: int)
+        if from == 0 && to > 0 then self.cut_above(0)
+
         for y in from..<to
             self.erase_cells(y, 0, self.cols)
             self.grid[usize(y)].wrapped = false
@@ -333,27 +374,42 @@ impl Terminal
      * the whole primary screen goes to the scrollback.
      */
     scroll_up(*self, n: int)
-        val whole = self.top == 0 && self.bottom == self.rows - 1 && !self.on_alt
+        self.shift_up(n, self.feeds_scrollback())
+
+    // `scroll_up`, with the rows leaving kept (`keep`) or dropped.
+    private[vterm] shift_up(*self, n: int, keep: bool)
         val k = if n > self.bottom - self.top + 1 then self.bottom - self.top + 1 else n
+
+        // What followed the region's bottom row stays where it is, and where the top rows are
+        // dropped the line above the region gets another below it.
+        self.grid[usize(self.bottom)].wrapped = false
+
+        if !keep then self.cut_above(self.top)
 
         for _ in 0..<k
             val gone = self.grid.remove(usize(self.top))
 
-            if whole
+            if keep
                 self.scrollback.push(gone)
 
                 if self.view_offset > 0 then self.scroll_view(1)
 
             self.grid.insert(usize(self.bottom), blank_row(self.cols, self.pen))
-    end scroll_up
+    end shift_up
 
     /** The region's rows moved down `n`, blank rows entering at its top. */
     scroll_down(*self, n: int)
         val k = if n > self.bottom - self.top + 1 then self.bottom - self.top + 1 else n
 
+        self.cut_above(self.top)
+
         for _ in 0..<k
             self.grid.remove(usize(self.bottom))
             self.grid.insert(usize(self.top), blank_row(self.cols, self.pen))
+
+        // The row now at the bottom has left its continuation behind.
+        self.grid[usize(self.bottom)].wrapped = false
+    end scroll_down
 
     /** IND: down a line, scrolling at the region's bottom. */
     index(*self)
