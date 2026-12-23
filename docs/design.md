@@ -187,7 +187,8 @@ standard library's, from sysl 0.23.0:
 | open a controller/secondary pair | `sysl.posix.tty.open_pty` |
 | set the window size | `sysl.posix.tty.set_window_size` |
 | start a shell leading a session whose controlling terminal is the secondary | `sysl.process.spawn(.., session = Session.New(..))` |
-| read what has arrived, without waiting for more | `sysl.io.fd_reader`, after `sysl.io.wait.ready` |
+| write what there is room for, without waiting | `File.non_blocking`, `File.write_some` on the controller |
+| read what has arrived, without waiting for more | `sysl.io.fd_reader` on the controller, after `sysl.io.wait.ready` |
 | reap the shell | `Spawned.try_wait` |
 
 ```
@@ -206,9 +207,12 @@ Pty.kill(signal) / Pty.close()
   stop the drawing.
 - **`write` never waits.** A program that is not reading leaves the terminal's input queue full, and
   a plain write would then wait for it -- for ever, if the program is itself waiting for its output to
-  be read. What does not fit is kept (`unsent`) and sent by later calls. A descriptor that polls
-  writable promises room for one byte, so input goes a byte at a time; the library has no
-  non-blocking mode for a `File`, which would let a long paste go in larger pieces.
+  be read. So the controller is non-blocking: `File.write_some` takes what there is room for, and the
+  rest is kept (`unsent`) and sent by later calls. The mode belongs to the controller's open file
+  description, so the program's side still waits, as a program expects of its terminal.
+- **Reads do not go through the `File`.** It reads ahead into a buffer of its own when the caller's
+  is nearly full, and bytes held there are invisible to `ready`: a program that wrote them and then
+  fell quiet would not have them shown. An `FdReader` on the same descriptor holds nothing back.
 - **The end of the output** is an empty read on macOS and `EIO` on Linux, and both are the end. The
   Linux half follows its documentation and has not been run.
 - **`wait` reads while it waits.** macOS holds a program in its exit until its terminal output has

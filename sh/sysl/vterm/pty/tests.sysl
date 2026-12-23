@@ -2,8 +2,9 @@ module sh.sysl.vterm.pty
 @tests
 
 import sh.sysl.vterm.{Color, Terminal, terminal}
-import sysl.fs.{IoError, NotFound, NotOpen}
+import sysl.fs.{IoError, NotFound, NotOpen, read_bytes, remove_file, temp_file}
 import sysl.process.{Status, Var, pipe, run}
+import sysl.buf.{Buf, buf}
 import sysl.posix.tty.WindowSize
 import sysl.text.{Search, Text}
 import sysl.time.{millis, monotonic, seconds, sleep}
@@ -290,3 +291,75 @@ pty_a_job_left_behind()
     assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(4))))
     assert(monotonic() - began < seconds(4), "the job was not waited for")
     assert_eq(t.text(0), "bye")
+
+// `count` bytes in numbered lines of ten, so that a piece lost, repeated or moved shows.
+private numbered(count: int) -> []const u8
+    val b: Buf[u8] = buf()
+
+    for i in 0..<count / 10
+        b.extend(s"${100000000 + i}\n".bytes)
+
+    b.view()
+end numbered
+
+@test("a paste far larger than the terminal's buffer is taken at once and arrives whole and in order",
+      timeout: 60)
+pty_a_large_paste()
+    var (file, name) = temp_file("vterm-paste-").unwrap()
+    file.close().unwrap()
+
+    var t = terminal(24, 80)
+    val paste = numbered(200000)
+    val p = spawn_shell("sh", ["-c", "stty raw -echo; echo ready; sleep 1; head -c 200000 > \"$1\"",
+                               "sh", name]).unwrap()
+
+    assert(until(p, &t, "ready"), "running")
+
+    val began = monotonic()
+
+    // In two pieces, the second behind what is still held of the first.
+    p.write(paste[0..<150000]).unwrap()
+
+    val held = p.unsent()
+
+    p.write(paste[150000..]).unwrap()
+
+    assert(monotonic() - began < millis(900), "neither write waited for the reader")
+    assert(held > 100000, s"most of the first is held, $held bytes")
+    assert(p.unsent() > held, "and the second behind it")
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert_eq(p.unsent(), 0)
+
+    val got = read_bytes(name).unwrap()
+
+    remove_file(name).unwrap()
+    assert_eq(got.len, paste.len)
+
+    for i in 0..<paste.len
+        assert(got[i] == paste[i], s"byte $i differs")
+end pty_a_large_paste
+
+@test("output followed by silence is all shown, none of it left behind", timeout: 60)
+pty_nothing_is_stranded()
+    // Around the size of one read and several times over it, each ending in words of its own.
+    for size in [65535, 65536, 65537, 300000]
+        var t = terminal(24, 80)
+        val p = hosted(s"head -c $size /dev/zero | tr '\\0' x; echo; echo all of $size; exec sleep 30")
+
+        assert(until(p, &t, s"all of $size"), s"the end of $size bytes")
+
+@test("the program's side of the terminal still waits, whatever the host's side does", timeout: 30)
+pty_the_program_side_blocks()
+    var t = terminal(24, 80)
+    val p = hosted("echo ready; line=$(head -n 1); echo \"rc=$? got=$line\"")
+
+    assert(until(p, &t, "ready"), "running")
+
+    // Nothing is there to read for a while: a read that did not wait would fail meanwhile.
+    assert_eq(p.wait(&t, millis(300)), Ok(None))
+
+    p.write("late\r".bytes).unwrap()
+
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+    assert(shown(&t).contains("rc=0 got=late"), s"read: ${shown(&t).trim()}")
+end pty_the_program_side_blocks

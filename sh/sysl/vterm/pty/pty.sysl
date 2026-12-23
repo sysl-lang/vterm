@@ -55,6 +55,9 @@ private val none_at_all = millis(0)
 struct Pty
     private controller: File
     private child: &Spawned
+    /** The controller again, for reading: a `File` may keep bytes it has read and not yet handed out,
+     * where `ready` cannot see them, and this reader keeps none.
+     */
     private reader: FdReader
     private room: []u8
     /** Input the terminal has not had room for yet, from `sent` on. */
@@ -80,6 +83,10 @@ spawn_shell(shell: string, args: []const string = [], dir: string = "", env: []c
     val fd = pair.controller.fd()?
 
     set_window_size(fd, size)?
+
+    // So that a write takes what there is room for and answers. The secondary is a separate open file
+    // description, so the program's side still waits.
+    pair.controller.non_blocking()?
 
     val vars: Buf[Var] = buf()
 
@@ -152,8 +159,10 @@ impl Pty
         loop
             val got = self.reader.read(self.room)
 
+            // Ready, and yet nothing there: not the end.
+            if self.reader.would_block() then break
+
             // End of input, which macOS reports as an empty read and Linux as a failed one (`EIO`).
-            // The descriptor is this value's own and was ready, so a failure has no other meaning.
             if got.len == 0
                 self.over = true
                 self.outgoing.clear()
@@ -241,26 +250,18 @@ impl Pty
         end loop
     end arrived
 
-    // Sends held input for as long as the terminal has room. Being ready to be written promises room
-    // for one byte and no more, and a longer write would wait for the rest, so it goes a byte at a
-    // time. Input that cannot be delivered is dropped with the error that says why.
+    // Sends held input for as long as the terminal has room. Input that cannot be delivered is dropped
+    // with the error that says why.
     private send(*self) -> Result[unit, IoError]
-        val fd = self.controller.fd()?
-
         while self.sent < self.outgoing.len()
-            if !ready(fd, Interest.Writable, none_at_all)? then return Ok(())
+            self.controller.write_some(self.outgoing.view()[self.sent..]) match
+                Ok(n) -> self.sent += n
+                Err(e) ->
+                    if e.would_block() then return Ok(())
 
-            self.controller.write(self.outgoing.view()[self.sent..<self.sent + 1])
-
-            val r = self.controller.flush()
-
-            if r.is_err()
-                self.outgoing.clear()
-                self.sent = 0
-                return r
-            end if
-
-            self.sent += 1
+                    self.outgoing.clear()
+                    self.sent = 0
+                    return Err(e)
         end while
 
         self.outgoing.clear()
