@@ -7,7 +7,7 @@ import sysl.process.{Status, Var, pipe, run}
 import sysl.buf.{Buf, buf}
 import sysl.posix.tty.WindowSize
 import sysl.text.{Search, Text}
-import sysl.time.{millis, monotonic, seconds, sleep}
+import sysl.time.{Duration, millis, monotonic, seconds, sleep, whole_millis}
 
 // Real programs on real pseudo-terminals, asserted by what the grid shows and how they ended. Each is
 // `sh -c` with a script of its own, which reads nobody's shell configuration. Every wait has a limit,
@@ -239,6 +239,113 @@ pty_a_flood_does_not_hold_the_caller()
     assert_eq(p.wait(&t, millis(50)), Ok(None))
     p.close().unwrap()
     assert_eq(p.wait(&t, patience), Ok(Some(Status.Signalled(1))))
+
+// A clock that goes on by a millisecond each time it is asked.
+private ticking() -> &Fn() -> Duration
+    val at: Buf[long] = buf()
+
+    at.push(0)
+
+    () ->
+        at[0] += 1
+        millis(at[0])
+end ticking
+
+@test("a pump with a time to keep to stops at the read that goes past it", timeout: 60)
+pty_pump_keeps_to_its_time()
+    var t = terminal(24, 80)
+    val p = hosted("exec yes flood")
+
+    // It asks the clock once to begin with and once after each read. `yes` may be behind it for a
+    // moment, which ends a pump early, so the most of many is what tells.
+    for (spend, reads) in [(0, 1usize), (1, 1usize), (2, 2usize), (5, 5usize)]
+        var most = 0usize
+
+        for _ in 0..<40
+            val clock = ticking()
+            val fed = p.pump_by(&t, patience, millis(spend), clock).unwrap()
+            val asked = usize(whole_millis(clock())) - 2
+
+            assert(fed > 0, "some of it was fed")
+            assert(asked <= reads, s"$asked reads for $spend ms")
+            assert(fed <= asked * timed_bytes, s"$fed bytes in $asked reads")
+
+            if asked > most then most = asked
+        end for
+
+        assert_eq(most, reads)
+    end for
+
+    p.close().unwrap()
+end pty_pump_keeps_to_its_time
+
+@test("a pump with time to spare feeds more than the bytes one without a time stops at", timeout: 60)
+pty_pump_by_time_has_no_byte_limit()
+    var t = terminal(24, 80, 0)
+    val p = hosted("yes | head -c 400000; exec sleep 30")
+    val still: &Fn() -> Duration = () -> millis(0)
+    var fed = 0usize
+
+    // The clock stands still, so only having caught up with the program ends a pump.
+    while fed < 600000
+        val n = p.pump_by(&t, patience, millis(1), still).unwrap()
+
+        assert(n > 0, s"$fed bytes and no more")
+        fed += n
+
+    assert_eq(fed, 600000)
+    assert_eq(p.pump(&t, millis(20), millis(20)), Ok(0))
+end pty_pump_by_time_has_no_byte_limit
+
+@test("pumps of no time at all lose nothing and repeat nothing", timeout: 60)
+pty_pump_a_read_at_a_time()
+    var t = terminal(24, 80, 30000)
+    val p = hosted("seq 1 20000")
+    var most = 0usize
+
+    while !p.ended()
+        val n = p.pump(&t, patience, millis(0)).unwrap()
+
+        if n > most then most = n
+
+    assert(most > 0 && most <= timed_bytes, s"$most bytes in one pump")
+
+    for i in 0..<20000
+        assert_eq(t.row_text(t.line(i)), s"${i + 1}")
+
+    assert_eq(p.pump(&t, patience, seconds(1)), Ok(0))
+    assert_eq(p.wait(&t, patience), Ok(Some(Status.Exited(0))))
+end pty_pump_a_read_at_a_time
+
+@test("a pump with a time to keep to still waits for output as long as it is told to", timeout: 30)
+pty_pump_waits_apart_from_its_time()
+    var t = terminal(24, 80)
+    val p = hosted("sleep 0.3; echo late; exec sleep 30")
+
+    assert_eq(p.pump(&t, millis(0), seconds(5)), Ok(0))
+
+    // No time to read in is not no time to wait.
+    assert(p.pump(&t, patience, millis(0)).unwrap() > 0, "it was waited for")
+    assert_eq(t.text(0), "late")
+end pty_pump_waits_apart_from_its_time
+
+@test("held input goes to the program before a pump reads any output", timeout: 60)
+pty_input_goes_before_output()
+    var t = terminal(24, 80)
+    val p = hosted("stty raw -echo; echo ready; sleep 0.5; head -c 50000 > /dev/null; exec yes")
+
+    assert(until(p, &t, "ready"), "running")
+    p.write("0123456789".repeat(5000).bytes).unwrap()
+
+    assert(p.unsent() > 0, "more than the terminal had room for")
+
+    // Each pump is one read at most; every byte held is gone by the time the flood behind it starts.
+    while p.pump(&t, patience, millis(0)).unwrap() == 0
+        ()
+
+    assert_eq(p.unsent(), 0)
+    p.close().unwrap()
+end pty_input_goes_before_output
 
 @test("input a program is not reading is held, not waited on, and all arrives once it reads",
       timeout: 60)

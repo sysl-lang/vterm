@@ -38,6 +38,11 @@ private const chunk_bytes: usize = 65536
  */
 private const pump_bytes: usize = 262144
 
+/** The most one read takes where the time is counted: little enough that feeding it is soon over,
+ * whatever the bytes are, since the clock is looked at between reads.
+ */
+private[pty] const timed_bytes: usize = 4096
+
 /** How often a wait looks up: for room to send input still held, and for the program's end. */
 private val step = millis(10)
 
@@ -148,16 +153,46 @@ impl Pty
      * Answers how many bytes were fed: 0 when the time ran out or the output has `ended`.
      *
      * One call feeds a few hundred kilobytes at most, so call it again while it answers more than 0.
+     * **That is a limit on bytes, and what a byte costs depends on what it says**: a caller with a
+     * frame to draw gives a limit on time as well, `spend`.
      */
     @blocks
     pump(*self, t: *Terminal, timeout: Duration) -> Result[usize, IoError]
         if self.over || !self.arrived(timeout)? then return Ok(0)
 
+        self.feed_while(t, self.room, fed -> fed < pump_bytes)
+
+    /** `pump`, reading and feeding for about `spend` once there is something, however many bytes that
+     * is. It stops between reads of a few kilobytes, so it is over by at most one of them, and **it
+     * makes one read whatever `spend` is**, so that a caller always gets on.
+     *
+     * Answering more than 0 it may have left some unread: call it again soon rather than wait for
+     * something to happen.
+     */
+    @blocks
+    pump(*self, t: *Terminal, timeout: Duration, spend: Duration) -> Result[usize, IoError] =
+        self.pump_by(t, timeout, spend, () -> monotonic())
+
+    // `pump` for `spend` by `clock`.
+    @blocks
+    private[pty] pump_by(*self, t: *Terminal, timeout: Duration, spend: Duration,
+                         clock: &Fn() -> Duration) -> Result[usize, IoError]
+        if self.over || !self.arrived(timeout)? then return Ok(0)
+
+        val deadline = clock() + spend
+
+        self.feed_while(t, self.room[0..<timed_bytes], fed -> clock() < deadline)
+    end pump_by
+
+    // Feeds `t` what there is, once there is something, a read into `room` at a time for as long as
+    // `more` says so of what has been fed. `more` is asked after each read, so there is always one.
+    @blocks
+    private feed_while(*self, t: *Terminal, room: []u8, more: &Fn(usize) -> bool) -> Result[usize, IoError]
         val fd = self.controller.fd()?
         var fed: usize = 0
 
         loop
-            val got = self.reader.read(self.room)
+            val got = self.reader.read(room)
 
             // Ready, and yet nothing there: not the end.
             if self.reader.would_block() then break
@@ -175,11 +210,11 @@ impl Pty
             self.outgoing.extend(t.take_replies().view())
             self.send_quietly()
 
-            if fed >= pump_bytes || !ready(fd, Interest.Readable, none_at_all)? then break
+            if !more(fed) || !ready(fd, Interest.Readable, none_at_all)? then break
         end loop
 
         Ok(fed)
-    end pump
+    end feed_while
 
     /** How the program ended, or `None` while it runs; it does not wait.
      *
@@ -200,7 +235,7 @@ impl Pty
 
             if how.is_some()
                 // A job left behind may hold the terminal open, so its end is not waited for.
-                while monotonic() < deadline && self.pump(t, settling)? > 0
+                while monotonic() < deadline && self.pump(t, settling, step)? > 0
                     ()
 
                 return Ok(how)
@@ -210,7 +245,7 @@ impl Pty
 
             if left <= none_at_all then return Ok(None)
 
-            if self.over then sleep(millis(1)) else self.pump(t, shorter(left, step))?
+            if self.over then sleep(millis(1)) else self.pump(t, shorter(left, step), shorter(left, step))?
         end loop
     end wait
 

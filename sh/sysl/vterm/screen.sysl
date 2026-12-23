@@ -1,6 +1,6 @@
 module sh.sysl.vterm
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 
 // The grid: rows of cells, the two screens, the scrollback ring, and the operations every control
 // function is written in terms of -- writing a character, scrolling a region, erasing a range.
@@ -12,14 +12,7 @@ struct Row
     cells: Buf[Cell]
     wrapped: bool
 
-blank_row(cols: int, pen: Pen) -> Row
-    val cells: Buf[Cell] = buf()
-
-    for _ in 0..<cols
-        cells.push(blank_cell(pen))
-
-    Row(cells, false)
-end blank_row
+blank_row(cols: int, pen: Pen) -> Row = Row(buf_filled(usize(cols), blank_cell(pen)), false)
 
 /** What DECSC saves and DECRC restores. */
 struct Saved

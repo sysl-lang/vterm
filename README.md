@@ -44,7 +44,9 @@ println(t.text(1))                        // hello world
 println(shell.wait(&t, seconds(1)))       // how it ended
 ```
 
-No call waits longer than it is told to, so the thread that draws the terminal can host its shell.
+No call waits longer than it is told to, so the thread that draws the terminal can host its shell. One
+that has a frame to draw says how long the reading may take as well, since a program can write faster
+than it can be shown: `shell.pump(&t, millis(0), millis(8))`.
 
 Finding text, a bounded piece at a time, newest first, across wrapped lines:
 

@@ -1,6 +1,6 @@
 module sh.sysl.vterm
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_with_capacity}
 import sysl.container.{Map, map}
 import sysl.text.from_utf8_unchecked
 
@@ -58,6 +58,8 @@ struct Terminal
     bells: int
     /** How many times the lines have been renumbered other than by the oldest being dropped. */
     renumbered: u64
+    /** The cells of the last blank row to come in, which the next is copied from: see `entering`. */
+    blanks: Buf[Cell]
 end Terminal
 
 // `Terminal.tail` when there is no character for a mark to follow on from.
@@ -71,7 +73,8 @@ terminal(rows: int, cols: int, scrollback_rows: int = 10000) -> Terminal
     var t = Terminal(r, c, screen_rows(r, c), screen_rows(r, c), false,
                      Scrollback(buf(), 0, usize(scrollback_rows), 0), 0, 0, false, plain_pen(),
                      fresh_saved(), fresh_saved(), 0, r - 1, buf(), default_modes(), parser(), utf8(),
-                     buf(), buf(), buf(), buf(), buf(), map(), moved, true, buf(), "", 0x42, 0x42, 0, 0, 0, 0, 0)
+                     buf(), buf(), buf(), buf(), buf(), map(), moved, true, buf(), "", 0x42, 0x42, 0, 0, 0, 0, 0,
+                     buf())
 
     t.reset_tabs()
     t
@@ -470,8 +473,26 @@ impl Terminal
 
                 if self.view_offset > 0 then self.scroll_view(1)
 
-            self.grid.insert(usize(self.bottom), blank_row(self.cols, self.pen))
+            self.grid.insert(usize(self.bottom), self.entering())
     end shift_up
+
+    // A blank row about to come in where others have scrolled. Every line a program ends brings one
+    // in, however little is on the line, so this is most of what short lines cost: the row is copied
+    // in one move into storage of its exact size, not written a cell at a time.
+    //
+    // The row that has just left the scrollback is not used again: whoever still holds it -- a
+    // selection does -- knows its line by it, and would find that line on the screen.
+    private[vterm] entering(*self) -> Row
+        val blank = blank_cell(self.pen)
+
+        if self.blanks.len() != usize(self.cols) || self.blanks[0] != blank
+            self.blanks = blank_row(self.cols, self.pen).cells
+
+        val cells = buf_with_capacity(usize(self.cols), blank)
+
+        cells.extend(self.blanks.view())
+        Row(cells, false)
+    end entering
 
     /** The region's rows moved down `n`, blank rows entering at its top. */
     scroll_down(*self, n: int)
@@ -481,7 +502,7 @@ impl Terminal
 
         for _ in 0..<k
             self.grid.remove(usize(self.bottom))
-            self.grid.insert(usize(self.top), blank_row(self.cols, self.pen))
+            self.grid.insert(usize(self.top), self.entering())
 
         // The row now at the bottom has left its continuation behind.
         self.grid[usize(self.bottom)].wrapped = false

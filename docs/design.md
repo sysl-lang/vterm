@@ -176,6 +176,11 @@ goes to scrollback; the alternate screen never adds to scrollback, and neither d
 a narrower region. `view_offset` is how far the view is scrolled back; the core answers
 `visible_row(i)` for the view's i-th line so the view never handles the ring itself.
 
+**What a line costs is mostly the blank row that comes in when it scrolls**, whatever is on the line,
+so a flood of short lines is the dearest output there is by the byte. That row is copied in one block
+from the last one, into storage of its exact size. The row dropped from a full scrollback is not used
+again for it: a view knows a selected line by the row it holds, and would find that line anew.
+
 **Modes** kept: insert (IRM), origin (DECOM), autowrap (DECAWM), cursor keys application (DECCKM),
 keypad application (DECKPAM/DECKPNM), cursor visible (DECTCEM), reverse video (DECSCNM), bracketed
 paste (2004), focus reporting (1004), mouse tracking (9, 1000, 1002, 1003), mouse encoding (default,
@@ -306,6 +311,7 @@ standard library's, from sysl 0.23.0:
 spawn_shell(shell, args, dir, env, size) -> Result[&Pty, IoError]
 
 Pty.pump(t: *Terminal, timeout) -> Result[usize, IoError]     // output onto `t`, `t`'s replies back
+Pty.pump(t: *Terminal, timeout, spend) -> ...                 // the same, for about `spend` of work
 Pty.write(bytes) -> Result[unit, IoError]                     // typed input
 Pty.resize(rows, cols) -> Result[unit, IoError]
 Pty.status() / Pty.wait(t, timeout) -> Result[Option[Status], IoError]
@@ -316,6 +322,11 @@ Pty.kill(signal) / Pty.close()
 - **No call waits longer than it is told to**, so one thread can draw a window and host its shell.
   `pump` answers after a few hundred kilobytes even when there is more, so a flood of output cannot
   stop the drawing.
+- **A frame is a time, not a number of bytes.** What a byte costs differs tenfold with the length of
+  the lines, so `pump` with `spend` looks at the clock between reads of 4 KB and stops when the time is
+  up. It makes one read however little time it has: a program nobody looks at is not left waiting on a
+  full terminal. `spend` begins when there is output, apart from `timeout`, which is the wait for it.
+- **Held input goes first**: `pump` sends what `write` had to keep before it reads anything.
 - **`write` never waits.** A program that is not reading leaves the terminal's input queue full, and
   a plain write would then wait for it -- for ever, if the program is itself waiting for its output to
   be read. So the controller is non-blocking: `File.write_some` takes what there is room for, and the
